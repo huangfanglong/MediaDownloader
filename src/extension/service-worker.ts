@@ -1760,7 +1760,7 @@ export class MediaDownloaderService {
       this.pendingDownloadNames.discardUrl(request.url);
       return { tag: "Err", error: otherFailureReason(String(error)) };
     }
-    this.pendingDownloadNames.addId(downloadId, request.filename);
+    this.pendingDownloadNames.addId(downloadId, request.filename, request.url);
     // Registered while the save runs so the panel's Cancel can reach the browser-level copy.
     this.activeBrowserSaveIds.set(plan.download_id, downloadId);
     const terminal = await this.waitForDownload(downloadId);

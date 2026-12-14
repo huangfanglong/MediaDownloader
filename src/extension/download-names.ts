@@ -20,26 +20,34 @@ export interface PendingDownloadItem {
 }
 
 export class PendingDownloadNames {
-  private readonly byUrl = new Map<string, string>();
-  private readonly byId = new Map<number, string>();
+  private readonly entries: Array<{ id?: number; url?: string; filename: string }> = [];
 
   /** Register the name for a download about to be started from `url`. */
   addUrl(url: string, filename: string): void {
-    this.byUrl.delete(url);
-    this.byUrl.set(url, filename);
-    trim(this.byUrl);
+    this.remove((entry) => entry.url === url);
+    this.entries.push({ url, filename });
+    this.trim();
   }
 
   /** Register the name against the download id returned by `chrome.downloads.download`. */
-  addId(id: number, filename: string): void {
-    this.byId.delete(id);
-    this.byId.set(id, filename);
-    trim(this.byId);
+  addId(id: number, filename: string, url?: string): void {
+    const linked =
+      (url !== undefined
+        ? this.entries.find((entry) => entry.url === url && entry.id === undefined)
+        : undefined) ??
+      this.entries.find((entry) => entry.id === undefined && entry.filename === filename);
+    if (linked !== undefined) {
+      linked.id = id;
+    } else {
+      this.remove((entry) => entry.id === id);
+      this.entries.push({ id, filename });
+    }
+    this.trim();
   }
 
   /** Forget a download that never started (the browser call failed). */
   discardUrl(url: string): void {
-    this.byUrl.delete(url);
+    this.remove((entry) => entry.url === url);
   }
 
   /**
@@ -48,38 +56,32 @@ export class PendingDownloadNames {
    */
   resolve(item: PendingDownloadItem): string | undefined {
     if (item.id !== undefined) {
-      const byId = this.byId.get(item.id);
-      if (byId !== undefined) {
-        this.byId.delete(item.id);
-        return byId;
-      }
+      const index = this.entries.findIndex((entry) => entry.id === item.id);
+      if (index >= 0) return this.entries.splice(index, 1)[0]?.filename;
     }
     if (item.url !== undefined) {
-      const byUrl = this.byUrl.get(item.url);
-      if (byUrl !== undefined) {
-        this.byUrl.delete(item.url);
-        return byUrl;
-      }
+      const index = this.entries.findIndex((entry) => entry.url === item.url);
+      if (index >= 0) return this.entries.splice(index, 1)[0]?.filename;
     }
     if (item.byExtensionId !== true) return undefined;
     // FIFO: the oldest still-pending name belongs to the earliest download, matching the order in
     // which Chrome raises these events.
-    const oldest = this.byUrl.keys().next();
-    if (oldest.done === true) return undefined;
-    const filename = this.byUrl.get(oldest.value);
-    this.byUrl.delete(oldest.value);
-    return filename;
+    return this.entries.shift()?.filename;
   }
 
   get size(): number {
-    return this.byUrl.size + this.byId.size;
+    return this.entries.length;
   }
-}
 
-function trim<Key>(map: Map<Key, string>): void {
-  while (map.size > MAX_PENDING_DOWNLOAD_NAMES) {
-    const oldest = map.keys().next();
-    if (oldest.done === true) break;
-    map.delete(oldest.value);
+  private remove(predicate: (entry: { id?: number; url?: string; filename: string }) => boolean): void {
+    for (let index = this.entries.length - 1; index >= 0; index -= 1) {
+      if (predicate(this.entries[index]!)) this.entries.splice(index, 1);
+    }
+  }
+
+  private trim(): void {
+    while (this.entries.length > MAX_PENDING_DOWNLOAD_NAMES) {
+      this.entries.shift();
+    }
   }
 }

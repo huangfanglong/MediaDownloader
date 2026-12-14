@@ -53,4 +53,14 @@ describe("pending download names", () => {
       `file-${MAX_PENDING_DOWNLOAD_NAMES}.mp4`,
     );
   });
+
+  it("removes both the id and URL copies when a name is matched by id", () => {
+    const pending = new PendingDownloadNames();
+    pending.addUrl("blob:first", "First.mp4");
+    pending.addId(1, "First.mp4", "blob:first");
+    expect(pending.resolve({ id: 1, byExtensionId: true, filename: "clip" })).toBe("First.mp4");
+    expect(pending.size).toBe(0);
+    pending.addUrl("blob:second", "Second.mp4");
+    expect(pending.resolve({ byExtensionId: true, filename: "clip" })).toBe("Second.mp4");
+  });
 });
