@@ -67,12 +67,15 @@ export function isSafePathComponent(component: string): boolean {
  * spaces, and prefixes reserved device names with `_`. An empty result becomes `fallback`.
  */
 export function repairPathComponent(component: string, fallback: string = EMPTY_NAME): string {
-  const repaired = component
+  let repaired = component
     .normalize("NFC")
     .replace(ILLEGAL_CHARACTERS, "")
-    .replace(LEADING_DOTS, "")
-    .replace(TRAILING_SEPARATOR, "")
     .trim();
+  for (;;) {
+    const next = repaired.replace(LEADING_DOTS, "").replace(TRAILING_SEPARATOR, "").trim();
+    if (next === repaired) break;
+    repaired = next;
+  }
   if (repaired.length === 0) return fallback;
   return RESERVED_COMPONENT.test(repaired) ? `_${repaired}` : repaired;
 }
@@ -86,11 +89,11 @@ export function repairPathComponent(component: string, fallback: string = EMPTY_
  * they stay reserved after the extension (`NUL.zip.mp4` is still NUL).
  */
 export function repairBasename(basename: string, fallback: string = EMPTY_NAME): string {
-  const repaired = basename
+  let repaired = basename
     .normalize("NFC")
     .replace(ILLEGAL_CHARACTERS, "")
-    .replace(LEADING_DOTS, "")
     .trim();
+  while (repaired.startsWith(".")) repaired = repaired.replace(LEADING_DOTS, "").trim();
   if (repaired.length === 0) return fallback;
   return RESERVED_COMPONENT.test(repaired) ? `_${repaired}` : repaired;
 }

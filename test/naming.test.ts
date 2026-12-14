@@ -328,3 +328,52 @@ describe("basename rendering (original `Ar`)", () => {
     expect(renderBasename({ title: "T" }, {}, baseRule).subdir).toBe("Downloads/");
   });
 });
+
+describe("smart naming edge cases", () => {
+  const rule = {
+    template: "%title",
+    selector: null,
+    max_length: 64,
+    replace: [],
+    subdir: "",
+    force_doc_title: false,
+  };
+
+  it("keeps dollar patterns in titles literal", () => {
+    expect(renderBasename({ title: "Price $$ and $& and $$" }, {}, rule).basename).toBe(
+      "Price and and",
+    );
+  });
+
+  it("replaces every placeholder without rescanning inserted values", () => {
+    expect(renderBasename({ title: "T" }, {}, { ...rule, template: "%title / %title" }).basename).toBe(
+      "T T",
+    );
+    expect(
+      renderBasename({ title: "%hostname" }, { url: "https://www.example.com/" }, {
+        ...rule,
+        template: "%title-%hostname",
+      }).basename,
+    ).toBe("hostname-example");
+  });
+
+  it("honours force_doc_title when choosing between media and page titles", () => {
+    expect(
+      renderBasename({ title: "Media title" }, { title: "Page title" }, {
+        ...rule,
+        force_doc_title: true,
+      }).basename,
+    ).toBe("Page title");
+  });
+
+  it("ignores trailing dots and IP literals for the hostname placeholder", () => {
+    expect(hostnameLabel("https://www.example.com./watch")).toBe("example");
+    expect(hostnameLabel("https://127.0.0.1/watch")).toBeUndefined();
+    expect(hostnameLabel("http://localhost:3000/watch")).toBeUndefined();
+  });
+
+  it("does not leave unsafe leading dots after sanitising", () => {
+    expect(sanitizeName("-.hidden")).toBe("hidden");
+    expect(sanitizeName(". .")).toBe(EMPTY_NAME);
+  });
+});

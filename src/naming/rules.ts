@@ -12,7 +12,7 @@
  *                 "selector": "#title h1", "directory": "YouTube/" } ] }
  */
 import { err, ok, type Result } from "../core/option.js";
-import { repairPathComponent } from "./safe-path.js";
+import { normalizeSubdir, repairPathComponent } from "./safe-path.js";
 import { sanitizeName } from "./sanitize.js";
 
 export interface SmartnamingDefault {
@@ -249,9 +249,8 @@ export function materializeRule(
     selector: selected.selector ? selectorValue : null,
     max_length: selected.max_length,
     replace,
-    subdir: downloadDirectory + (selected.subdir || ""),
+    subdir: normalizeSubdir(downloadDirectory) + (selected.subdir || ""),
     force_doc_title: selected.force_doc_title,
   };
 }
-
 

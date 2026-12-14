@@ -44,18 +44,27 @@ export function hostnameLabel(url: string | undefined): string | undefined {
   if (!url) return undefined;
   let host: string;
   try {
-    host = new URL(url).host;
+    host = new URL(url).hostname.replace(/\.+$/u, "");
   } catch {
     return undefined;
   }
-  const labels = host.split(".").slice(-2);
-  labels.pop();
-  return labels[0];
+  if (
+    host.length === 0 ||
+    host.includes(":") ||
+    /^\d{1,3}(?:\.\d{1,3}){3}$/u.test(host)
+  ) {
+    return undefined;
+  }
+  const labels = host.split(".");
+  return labels.length < 2 ? undefined : labels[labels.length - 2];
 }
 
 /** Pick the first non-empty title; an empty media title must not erase the page title. */
-function pickTitle(media: NameMediaLike, meta: NameMetaLike): string | undefined {
-  for (const candidate of [media.title, meta.title, media.filename]) {
+function pickTitle(media: NameMediaLike, meta: NameMetaLike, forceDocTitle = false): string | undefined {
+  const candidates = forceDocTitle
+    ? [meta.title, media.title, media.filename]
+    : [media.title, meta.title, media.filename];
+  for (const candidate of candidates) {
     if (candidate === undefined) continue;
     const trimmed = candidate.trim();
     if (trimmed.length > 0) return trimmed;
@@ -72,25 +81,23 @@ export function renderBasename(
   meta: NameMetaLike,
   rule: MaterializedRule,
 ): RenderedName {
-  const title = pickTitle(media, meta);
+  const title = pickTitle(media, meta, rule.force_doc_title);
   const hostname = hostnameLabel(meta.url);
 
-  let template = rule.template;
-  const apply = (placeholder: string, value: string | undefined): void => {
-    if (value) {
-      template = template.replace(placeholder, value);
-      return;
-    }
-    template = template
-      .replace(` ${placeholder}`, "")
-      .replace(`-${placeholder}`, "")
-      .replace(`_${placeholder}`, "")
-      .replace(placeholder, "");
+  const values: Record<string, string | undefined> = {
+    [PLACEHOLDERS[0]]: title,
+    [PLACEHOLDERS[1]]: hostname,
+    [PLACEHOLDERS[2]]: rule.selector ?? undefined,
   };
-
-  apply(PLACEHOLDERS[0], title);
-  apply(PLACEHOLDERS[1], hostname);
-  apply(PLACEHOLDERS[2], rule.selector ?? undefined);
+  // One pass: values inserted for a placeholder are never scanned again, and a function
+  // replacement keeps `$` sequences in page titles literal.
+  const template = rule.template.replace(
+    /([ _-]?)(%title|%hostname|%selector)/gu,
+    (_match, separator: string, placeholder: string) => {
+      const value = values[placeholder];
+      return value ? `${separator}${value}` : "";
+    },
+  );
 
   let basename = template || title || hostname || "";
   basename = sanitizeName(basename).substring(0, rule.max_length);

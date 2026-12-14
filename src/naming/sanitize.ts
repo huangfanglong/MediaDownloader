@@ -35,6 +35,8 @@ export function sanitizeName(input: string): string {
     .replace(DASH_RUNS, "-")
     .replace(SPACE_RUNS, " ")
     .replace(LEADING_SEPARATORS, "")
+    .replace(LEADING_DOTS, "")
+    .replace(LEADING_SEPARATORS, "")
     .substring(0, SANITIZE_LIMIT)
     .replace(TRAILING_SEPARATORS, "");
   return sanitized.length === 0 ? EMPTY_NAME : sanitized;
