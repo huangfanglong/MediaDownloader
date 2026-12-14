@@ -1,6 +1,7 @@
 import { parseMpd } from "../manifests/dash.js";
 import { classifyHintUrl, fileIdentity, type HintVariant, type PageMediaHint } from "./media-hint.js";
 import { instagramAssetKey, unescapeJson } from "./page-adapter-utils.js";
+import { fetchWithPageTimeout } from "./page-fetch.js";
 
 const INSTAGRAM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -164,11 +165,25 @@ function cacheInstagramHints(pageUrl: string, hints: PageMediaHint[]): void {
   instagramHintsCache.set(pageUrl, { at: Date.now(), hints });
 }
 const instagramHintsCache = new Map<string, { at: number; hints: PageMediaHint[] }>();
+const instagramHintsPending = new Map<string, Promise<PageMediaHint[]>>();
 const INSTAGRAM_HINTS_TTL_MS = 60_000;
 
 export async function collectInstagramHints(
   pageUrl: string,
   fetchImpl: typeof fetch = fetch,
+): Promise<PageMediaHint[]> {
+  const pending = instagramHintsPending.get(pageUrl);
+  if (pending !== undefined) return pending;
+  const request = collectInstagramHintsOnce(pageUrl, fetchImpl).finally(() => {
+    instagramHintsPending.delete(pageUrl);
+  });
+  instagramHintsPending.set(pageUrl, request);
+  return request;
+}
+
+async function collectInstagramHintsOnce(
+  pageUrl: string,
+  fetchImpl: typeof fetch,
 ): Promise<PageMediaHint[]> {
   const shortcode = instagramShortcode(pageUrl);
   const mediaId = shortcode === undefined ? undefined : instagramMediaId(shortcode);
@@ -188,7 +203,7 @@ export async function collectInstagramHints(
     for (const endpoint of endpoints) {
       let response: Response;
       try {
-        response = await fetchImpl(endpoint, {
+        response = await fetchWithPageTimeout(fetchImpl, endpoint, {
           credentials: "include",
           headers: {
             accept: "*/*",

@@ -1,4 +1,5 @@
 import type { PageMediaHint } from "./media-hint.js";
+import { fetchWithPageTimeout } from "./page-fetch.js";
 
 interface YouTubePlayerResponse {
   playabilityStatus?: { status?: string; reason?: string };
@@ -293,7 +294,7 @@ export async function collectYouTubeInnerTubeHints(
       const endpoint = `https://www.youtube.com/youtubei/v1/player?prettyPrint=false${
         config.apiKey ? `&key=${config.apiKey}` : ""
       }`;
-      const response = await fetchImpl(endpoint, {
+      const response = await fetchWithPageTimeout(fetchImpl, endpoint, {
         method: "POST",
         credentials: "include",
         headers: {

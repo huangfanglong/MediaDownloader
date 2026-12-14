@@ -1,4 +1,5 @@
 import type { HintVariant, PageMediaHint } from "./media-hint.js";
+import { fetchWithPageTimeout } from "./page-fetch.js";
 
 interface BilibiliDashVideo {
   id?: number;
@@ -114,6 +115,7 @@ function bilibiliCid(pageUrl: string): number | undefined {
 }
 
 const bilibiliHintsCache = new Map<string, { at: number; hints: PageMediaHint[] }>();
+const bilibiliHintsPending = new Map<string, Promise<PageMediaHint[]>>();
 const BILIBILI_HINTS_TTL_MS = 60_000;
 
 export async function collectBilibiliApiHints(
@@ -128,8 +130,26 @@ export async function collectBilibiliApiHints(
   const cacheKey = `${bvid}:${cid}`;
   const cached = bilibiliHintsCache.get(cacheKey);
   if (cached !== undefined && Date.now() - cached.at < BILIBILI_HINTS_TTL_MS) return cached.hints;
+  const pending = bilibiliHintsPending.get(cacheKey);
+  if (pending !== undefined) return pending;
+  const request = collectBilibiliHintsOnce(pageUrl, document, fetchImpl, bvid, cid, cacheKey).finally(() => {
+    bilibiliHintsPending.delete(cacheKey);
+  });
+  bilibiliHintsPending.set(cacheKey, request);
+  return request;
+}
+
+async function collectBilibiliHintsOnce(
+  pageUrl: string,
+  document: Document,
+  fetchImpl: typeof fetch,
+  bvid: string,
+  cid: number,
+  cacheKey: string,
+): Promise<PageMediaHint[]> {
   try {
-    const response = await fetchImpl(
+    const response = await fetchWithPageTimeout(
+      fetchImpl,
       `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=127&fnval=4048&fourk=1`,
       { credentials: "include" },
     );
