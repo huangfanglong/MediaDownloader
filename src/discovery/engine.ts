@@ -553,7 +553,7 @@ export class DiscoveryEngine {
 
     const entry: PlaylistEntry = {
       quality: {},
-      demuxer: mimeDemuxer ?? "mp4", // original `m.unwrapOr("mp4")` (D14)
+      demuxer: descriptor.libavDemuxer ?? mimeDemuxer ?? "mp4",
       av: { video: mediaUrl, audio: false },
       ...(size !== undefined ? { size } : {}),
     };
@@ -685,8 +685,9 @@ export class DiscoveryEngine {
    */
   private isFragmentStreamItem(event: ResponseStartedEvent, initiator: URL, mediaUrl: URL): boolean {
     const now = this.deps.now();
+    const streamKey = `${event.tabId}|${initiator.href}`;
     const state =
-      this.fragmentStreams.get(initiator.href) ?? { events: [], streaming: false, lastActivity: 0 };
+      this.fragmentStreams.get(streamKey) ?? { events: [], streaming: false, lastActivity: 0 };
     // The stream is over only once the window since its last activity has expired.
     if (state.streaming && now - state.lastActivity > FRAGMENT_STREAM_WINDOW_MS) {
       state.streaming = false;
@@ -698,12 +699,12 @@ export class DiscoveryEngine {
       state.events = [];
       state.streaming = true;
       state.lastActivity = now;
-      this.fragmentStreams.set(initiator.href, state);
+      this.fragmentStreams.set(streamKey, state);
       return true;
     }
     state.events.push({ at: now, hash: directMediaHash(mediaUrl) });
     state.lastActivity = now;
-    this.fragmentStreams.set(initiator.href, state);
+    this.fragmentStreams.set(streamKey, state);
     if (this.fragmentStreams.size > FRAGMENT_STREAM_STATE_CAP) {
       const oldest = this.fragmentStreams.keys().next();
       if (!oldest.done) this.fragmentStreams.delete(oldest.value);
@@ -823,7 +824,10 @@ export class DiscoveryEngine {
   /** `Vx` (D31): insert plus supersede rules, then FIFO trim for bounded sites. */
   private insert(item: MediaItem, tab: TabRegistry): void {
     tab.media.set(item.hash, item);
-    this.supersede(item, tab);
+    // A DASH candidate only supersedes direct media after its manifest actually parses.
+    if (!(item.type === "mpd_playlist" && (item.playlist?.length ?? 0) === 0)) {
+      this.supersede(item, tab);
+    }
     if (tab.fifo) this.trimFifo(tab.media);
   }
 

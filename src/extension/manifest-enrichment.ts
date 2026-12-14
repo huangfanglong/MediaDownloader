@@ -79,8 +79,14 @@ export class ManifestEnrichment {
       { headers: headersForPlan(item.sent_headers) },
       { maxBytes: MAX_MANIFEST_BYTES, redirect: "error" },
     );
-    if (fetched.tag === "Err") return;
-    if (!endedAtApprovedUrl(fetched.value, manifestUrl, true)) return;
+    if (fetched.tag === "Err") {
+      this.engine.removeMedia(tabId, item.hash);
+      return;
+    }
+    if (!endedAtApprovedUrl(fetched.value, manifestUrl, true)) {
+      this.engine.removeMedia(tabId, item.hash);
+      return;
+    }
     const text = new TextDecoder().decode(fetched.value.bytes);
     const parsed = parsePlaylist(text, manifestUrl);
     if (parsed.kind === "invalid") {
@@ -209,7 +215,10 @@ export class ManifestEnrichment {
     if (!endedAtApprovedUrl(fetched.value, manifestUrl, true)) return;
     const text = new TextDecoder().decode(fetched.value.bytes);
     const parsed = parseMpd(text, manifestUrl);
-    if (parsed.tag === "Err") return;
+    if (parsed.tag === "Err") {
+      this.engine.removeMedia(tabId, item.hash);
+      return;
+    }
     const mpd = parsed.value;
     const entries: PlaylistEntry[] = [
       ...mpd.video.map((entry) => ({

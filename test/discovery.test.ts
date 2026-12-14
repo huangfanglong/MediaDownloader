@@ -195,12 +195,14 @@ describe("engine: per-tab registry", () => {
     expect(dash?.type).toBe("mpd_playlist");
 
     let media = engine.mediaForTab(1);
-    expect(media.has(smallDirect!.hash)).toBe(false);
+    // Detection of the candidate must not remove the direct file before the DASH manifest parses.
+    expect(media.has(smallDirect!.hash)).toBe(true);
     expect(media.has(largeDirect!.hash)).toBe(true);
 
     engine.attachPlaylist(1, dash!.hash, [], { manifestText: "<MPD/>" });
     media = engine.mediaForTab(1);
     expect(media.has(dashPlaylistHash("<MPD/>"))).toBe(true);
+    expect(media.has(smallDirect!.hash)).toBe(false);
     expect(media.has(largeDirect!.hash)).toBe(true);
     expect(media.size).toBe(2);
   });
