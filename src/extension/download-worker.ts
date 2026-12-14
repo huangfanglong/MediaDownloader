@@ -399,9 +399,11 @@ export class DownloadWorker {
     headers: Headers,
     signal?: AbortSignal,
     onProgress?: TrackProgress,
+    captureOrigin = url.origin,
   ): Promise<Result<Uint8Array, string>> {
+    const scopedHeaders = scopedHeadersFor(url.href, captureOrigin, headers);
     if (isRangeBoundCdn(url)) {
-      const ranged = await fetchRanged(this.deps.fetchImpl, url, headers, {
+      const ranged = await fetchRanged(this.deps.fetchImpl, url, scopedHeaders, {
         signal,
         redirect: "error",
         onBytes: (fetched, total) => onProgress?.(fetched, total),
@@ -416,7 +418,7 @@ export class DownloadWorker {
     const fetched = await fetchBytes(
       this.deps.fetchImpl,
       url.href,
-      { headers },
+      { headers: scopedHeaders },
       {
         signal,
         redirect: "error",
@@ -485,9 +487,14 @@ export class DownloadWorker {
     const onTotalSize = (size: number): void => {
       totalSize = size;
     };
+    const captureOrigin =
+      plan.headers_origin !== undefined && plan.headers_origin !== ""
+        ? plan.headers_origin
+        : plan.url.origin;
+    const scopedHeaders = scopedHeadersFor(plan.url.href, captureOrigin, headers);
     try {
       if (isRangeBoundCdn(plan.url)) {
-        const ranged = await fetchRanged(this.deps.fetchImpl, plan.url, headers, {
+        const ranged = await fetchRanged(this.deps.fetchImpl, plan.url, scopedHeaders, {
           signal,
           redirect: "error",
           onChunk,
@@ -505,7 +512,7 @@ export class DownloadWorker {
         let fetched = await fetchBytes(
           this.deps.fetchImpl,
           directUrl,
-          { headers },
+          { headers: scopedHeaders },
           { signal, onChunk, onTotalSize, redirect: "error" },
         );
         if (
@@ -518,7 +525,7 @@ export class DownloadWorker {
           fetched = await fetchBytes(
             this.deps.fetchImpl,
             directUrl,
-            { headers, range: "bytes=0-" },
+            { headers: scopedHeaders, range: "bytes=0-" },
             { signal, onChunk, onTotalSize, redirect: "error" },
           );
         }
@@ -574,7 +581,9 @@ export class DownloadWorker {
     signal: AbortSignal | undefined,
     nameBase: string,
     onProgress?: TrackProgress,
+    captureOrigin = url.origin,
   ): Promise<Result<StagedTransfer, string>> {
+    const scopedHeaders = scopedHeadersFor(url.href, captureOrigin, headers);
     const extension = extensionForUrl(url) ?? "bin";
     let staged: StagedFile;
     try {
@@ -590,7 +599,7 @@ export class DownloadWorker {
     };
     try {
       if (isRangeBoundCdn(url)) {
-        const ranged = await fetchRanged(this.deps.fetchImpl, url, headers, {
+        const ranged = await fetchRanged(this.deps.fetchImpl, url, scopedHeaders, {
           signal,
           redirect: "error",
           onChunk,
@@ -608,7 +617,7 @@ export class DownloadWorker {
         const fetched = await fetchBytes(
           this.deps.fetchImpl,
           url.href,
-          { headers },
+          { headers: scopedHeaders },
           {
             signal,
             redirect: "error",
@@ -751,6 +760,10 @@ export class DownloadWorker {
     const root = await this.deps.openRoot();
     if (!root) return err("staging unavailable");
     const headers = headersForPlan(plan.headers);
+    const captureOrigin =
+      plan.headers_origin !== undefined && plan.headers_origin !== ""
+        ? plan.headers_origin
+        : plan.url.origin;
 
     if (plan.strategy.startsWith("mpd_")) {
       return err("DASH downloads require segment resolution, which is not supported yet");
@@ -799,9 +812,9 @@ export class DownloadWorker {
           if (target === "mp3") return err("ffmpeg unavailable: audio extraction unsupported");
           // No FFmpeg: fetch both tracks and merge them into a staged file with the in-memory
           // fMP4 muxer (fragmented MP4 inputs only); the merged file is never buffered whole.
-          const videoBytes = await this.fetchSourceBytes(plan.url, headers, signal, reportSourceProgress(0));
+          const videoBytes = await this.fetchSourceBytes(plan.url, headers, signal, reportSourceProgress(0), captureOrigin);
           if (videoBytes.tag === "Err") return videoBytes;
-          const audioBytes = await this.fetchSourceBytes(plan.url_audio, headers, signal, reportSourceProgress(1));
+          const audioBytes = await this.fetchSourceBytes(plan.url_audio, headers, signal, reportSourceProgress(1), captureOrigin);
           if (audioBytes.tag === "Err") return audioBytes;
           const muxed = await this.muxStagedTracks(root, plan, videoBytes.value, audioBytes.value);
           if (muxed.tag === "Err") return muxed;
@@ -820,6 +833,7 @@ export class DownloadWorker {
             signal,
             `${plan.download_id}-audio`,
             reportSourceProgress(1, [1]),
+            captureOrigin,
           );
           if (audioStaged.tag === "Err") return audioStaged;
           try {
@@ -852,6 +866,7 @@ export class DownloadWorker {
             signal,
             `${plan.download_id}-video`,
             reportSourceProgress(0),
+            captureOrigin,
           );
           if (videoStaged.tag === "Err") return videoStaged;
           const audioStaged = await this.stageSourceTrack(
@@ -861,6 +876,7 @@ export class DownloadWorker {
             signal,
             `${plan.download_id}-audio`,
             reportSourceProgress(1),
+            captureOrigin,
           );
           if (audioStaged.tag === "Err") {
             await this.cleanupStagedTransfer(root, videoStaged.value);

@@ -121,4 +121,27 @@ describe("transfer fetch safety", () => {
     expect(redirects.length).toBeGreaterThan(0);
     expect(redirects.every((redirect) => redirect === "error")).toBe(true);
   });
+
+  it("does not send captured credentials to a different origin", async () => {
+    const seen: Headers[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      seen.push(new Headers(init?.headers));
+      return response(new Uint8Array(1200).fill(1));
+    };
+    const worker = new DownloadWorker({
+      channel,
+      fetchImpl,
+      openRoot: async () => createFakeOpfs().root,
+    });
+    const result = await worker.runPlan({
+      ...directPlan,
+      headers_origin: "https://origin.test",
+      headers: new Headers({ Authorization: "Bearer secret", "X-Custom": "value" }),
+      url: new URL("https://cdn.other/clip.mp4"),
+    });
+    expect(result.tag).toBe("Ok");
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((headers) => headers.get("authorization") === null)).toBe(true);
+    expect(seen.every((headers) => headers.get("x-custom") === null)).toBe(true);
+  });
 });

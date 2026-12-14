@@ -42,7 +42,7 @@ import { DiscoveryEngine, SNIFF_RESOURCE_TYPES, type BehaviourGate } from "../di
 import { buildPlan } from "../plan/build.js";
 import { applyOutputFormat, normalizeOutputFormat, type OutputFormat } from "../plan/output-format.js";
 import { buildPreviewPlan } from "../plan/strategies.js";
-import { fetchBytes, headersForPlan, isCredentialHeader, type FetchLike } from "../transfer/fetch.js";
+import { fetchBytes, headersForPlan, isCredentialHeader, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
 import { isMediaOutputExtension } from "../transfer/media-extensions.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
@@ -1629,6 +1629,11 @@ export class MediaDownloaderService {
     completion.catch(() => undefined);
     const chunkSize = 2 * 1024 * 1024;
     const total = declaredSize(plan.url);
+    const captureOrigin =
+      plan.headers_origin !== undefined && plan.headers_origin !== ""
+        ? plan.headers_origin
+        : plan.url.origin;
+    const scopedHeaders = scopedHeadersFor(plan.url.href, captureOrigin, headersForPlan(plan.headers));
     let offset = 0;
     let finished = false;
     try {
@@ -1639,7 +1644,7 @@ export class MediaDownloaderService {
         const fetched = await fetchBytes(
           this.fetchImpl,
           plan.url.href,
-          { headers: headersForPlan(plan.headers), range: `bytes=${offset}-${end}` },
+          { headers: scopedHeaders, range: `bytes=${offset}-${end}` },
           // A later chunk can never legitimately exceed the requested range, so cap what is read
           // into memory before the integrity check can reject it.
           { signal, redirect: "error", ...(offset > 0 ? { maxBytes: chunkSize } : {}) },
@@ -1653,7 +1658,7 @@ export class MediaDownloaderService {
           const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
           return {
             tag: "Err",
-            error: `${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"} range=${offset}-${end} headers=[${[...headersForPlan(plan.headers).keys()].join(",")}] (${plan.url.href})`,
+            error: `${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"} range=${offset}-${end} headers=[${[...scopedHeaders.keys()].join(",")}] (${plan.url.href})`,
           };
         }
         const bytes = fetched.value.bytes;
