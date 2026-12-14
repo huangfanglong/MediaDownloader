@@ -472,6 +472,27 @@ export async function handleMediaStreamRequest(
   }
 }
 
+/**
+ * Fetch like the page's own requests. A public CDN usually answers with
+ * `Access-Control-Allow-Origin: *`, which the browser rejects for credentialed requests, so try
+ * the page's default (same-origin) credential mode first and fall back to cookies only when the
+ * server explicitly asks for authentication.
+ */
+async function fetchPageResource(href: string, signal: AbortSignal): Promise<Response> {
+  const first = await fetch(href, {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  if (first.ok || (first.status !== 401 && first.status !== 403)) return first;
+  await first.body?.cancel?.().catch(() => undefined);
+  return fetch(href, {
+    credentials: "include",
+    cache: "no-store",
+    signal,
+  });
+}
+
 /** Fetch a manifest text with the page's own credentials and CORS allowances. */
 export async function fetchPlaylistTextInPage(
   href: string,
@@ -479,11 +500,7 @@ export async function fetchPlaylistTextInPage(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
   try {
-    const response = await fetch(href, {
-      credentials: "include",
-      cache: "no-store",
-      signal: controller.signal,
-    });
+    const response = await fetchPageResource(href, controller.signal);
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
     const bytes = await response.arrayBuffer();
     if (bytes.byteLength > 8 * 1024 * 1024) {
@@ -504,11 +521,7 @@ export async function fetchBytesInPage(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
-    const response = await fetch(href, {
-      credentials: "include",
-      cache: "no-store",
-      signal: controller.signal,
-    });
+    const response = await fetchPageResource(href, controller.signal);
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (bytes.byteLength > 16 * 1024 * 1024) {

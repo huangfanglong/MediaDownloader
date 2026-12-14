@@ -154,10 +154,14 @@ export interface ScriptingGateway {
     tabId: number,
     func: (...args: never[]) => Result,
     args: unknown[],
-    options?: { world?: "MAIN" | "ISOLATED"; injectImmediately?: boolean },
+    options?: { world?: "MAIN" | "ISOLATED"; injectImmediately?: boolean; frameIds?: number[] },
   ): Promise<Result | undefined>;
   /** Injects packaged scripts into a tab (used to heal tabs opened before an extension reload). */
-  executeFilesInTab(tabId: number, files: string[], options?: { world?: "MAIN" | "ISOLATED" }): Promise<void>;
+  executeFilesInTab(
+    tabId: number,
+    files: string[],
+    options?: { world?: "MAIN" | "ISOLATED"; frameIds?: number[] },
+  ): Promise<void>;
 }
 
 export interface OffscreenGateway {

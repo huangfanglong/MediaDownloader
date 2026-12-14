@@ -214,14 +214,20 @@ const scriptingGateway = (): ScriptingGateway => {
   return {
     async executeFilesInTab(tabId, files, options) {
       await api.scripting.executeScript({
-        target: { tabId },
+        target: {
+          tabId,
+          ...(options?.frameIds !== undefined ? { frameIds: options.frameIds } : {}),
+        },
         files,
         ...(options?.world ? { world: options.world } : {}),
       });
     },
     async executeInTab(tabId, func, args, options) {
       const results: ChromeNamespace[] = await api.scripting.executeScript({
-        target: { tabId },
+        target: {
+          tabId,
+          ...(options?.frameIds !== undefined ? { frameIds: options.frameIds } : {}),
+        },
         func,
         args,
         ...(options?.world ? { world: options.world } : {}),

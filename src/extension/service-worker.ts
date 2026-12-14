@@ -1816,7 +1816,10 @@ export class MediaDownloaderService {
   /** Fetch a manifest in the originating page context when the offscreen worker is rejected. */
   private async fetchTextViaPage(downloadId: string, href: string): Promise<string | undefined> {
     const entry = this.session.downloading.get(downloadId);
-    if (entry === undefined || entry.meta.tab_id === undefined) return undefined;
+    if (entry === undefined || entry.meta.tab_id === undefined) {
+      console.warn("[media-downloader] page-context manifest fetch has no live tab");
+      return undefined;
+    }
     let url: URL;
     try {
       url = new URL(href);
@@ -1827,29 +1830,36 @@ export class MediaDownloaderService {
       entry.download_args.headers_origin !== undefined && entry.download_args.headers_origin !== ""
         ? entry.download_args.headers_origin
         : entry.download_args.url.origin;
-    if (!isSafeManifestChildUrl(url, captureOrigin)) return undefined;
-    try {
-      const response = await this.gateway.runtime.sendToTab(
-        entry.meta.tab_id,
-        {
-          msg: {
-            name: RELAY_MESSAGES.MediaPlaylistRequest,
-            data: { request_id: crypto.randomUUID(), url: url.href },
-          },
-          channel: Channel.FromServiceToInjected,
-        },
-        { frameId: entry.media.frame_id ?? 0 },
-      );
-      if (
-        response !== null &&
-        typeof response === "object" &&
-        (response as { ok?: unknown }).ok === true &&
-        typeof (response as { text?: unknown }).text === "string"
-      ) {
-        return (response as { text: string }).text;
-      }
-    } catch {
+    if (!isSafeManifestChildUrl(url, captureOrigin)) {
+      console.warn("[media-downloader] page-context manifest fetch refused an unsafe URL");
       return undefined;
+    }
+    const response = await this.askPageFrame(entry, {
+      msg: {
+        name: RELAY_MESSAGES.MediaPlaylistRequest,
+        data: { request_id: crypto.randomUUID(), url: url.href },
+      },
+      channel: Channel.FromServiceToInjected,
+    });
+    if (
+      response !== null &&
+      typeof response === "object" &&
+      (response as { ok?: unknown }).ok === true &&
+      typeof (response as { text?: unknown }).text === "string"
+    ) {
+      return (response as { text: string }).text;
+    }
+    if (
+      response !== null &&
+      typeof response === "object" &&
+      typeof (response as { error?: unknown }).error === "string"
+    ) {
+      console.warn(
+        "[media-downloader] page-context manifest fetch failed:",
+        (response as { error: string }).error,
+      );
+    } else {
+      console.warn("[media-downloader] page-context manifest fetch got no response from the page frame");
     }
     return undefined;
   }
@@ -1869,30 +1879,58 @@ export class MediaDownloaderService {
         ? entry.download_args.headers_origin
         : entry.download_args.url.origin;
     if (!isSafeManifestChildUrl(url, captureOrigin)) return undefined;
+    const response = await this.askPageFrame(entry, {
+      msg: {
+        name: RELAY_MESSAGES.MediaBytesRequest,
+        data: { url: url.href },
+      },
+      channel: Channel.FromServiceToInjected,
+    });
+    if (
+      response !== null &&
+      typeof response === "object" &&
+      (response as { ok?: unknown }).ok === true &&
+      typeof (response as { base64?: unknown }).base64 === "string"
+    ) {
+      return (response as { base64: string }).base64;
+    }
+    return undefined;
+  }
+
+  /** Ask the page frame for a resource, replacing a pre-update content script if needed. */
+  private async askPageFrame(entry: DownloadingEntry, envelope: Envelope): Promise<unknown> {
+    if (entry.meta.tab_id === undefined) return undefined;
+    const tabId = entry.meta.tab_id;
+    const frameId = entry.media.frame_id ?? 0;
     try {
-      const response = await this.gateway.runtime.sendToTab(
-        entry.meta.tab_id,
-        {
-          msg: {
-            name: RELAY_MESSAGES.MediaBytesRequest,
-            data: { url: url.href },
-          },
-          channel: Channel.FromServiceToInjected,
+      const response = await this.gateway.runtime.sendToTab(tabId, envelope, { frameId });
+      if (response !== undefined) return response;
+    } catch {
+      // No bridge in the frame yet; install one and retry below.
+    }
+    try {
+      await this.gateway.scripting.executeInTab(
+        tabId,
+        () => {
+          const scope = globalThis as {
+            __mediaDownloaderContentBridgeInstalled?: boolean;
+            __mediaDownloaderBridgePing?: () => boolean;
+          };
+          delete scope.__mediaDownloaderContentBridgeInstalled;
+          delete scope.__mediaDownloaderBridgePing;
         },
-        { frameId: entry.media.frame_id ?? 0 },
+        [],
+        { world: "ISOLATED", frameIds: [frameId] },
       );
-      if (
-        response !== null &&
-        typeof response === "object" &&
-        (response as { ok?: unknown }).ok === true &&
-        typeof (response as { base64?: unknown }).base64 === "string"
-      ) {
-        return (response as { base64: string }).base64;
-      }
+      await this.gateway.scripting.executeFilesInTab(tabId, ["content-script.js"], { frameIds: [frameId] });
     } catch {
       return undefined;
     }
-    return undefined;
+    try {
+      return await this.gateway.runtime.sendToTab(tabId, envelope, { frameId });
+    } catch {
+      return undefined;
+    }
   }
 
   /**
