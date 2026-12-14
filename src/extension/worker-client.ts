@@ -72,11 +72,11 @@ export class WorkerClient {
   /** Ensure the offscreen document and worker exist; idempotent and concurrency-safe. */
   async ensureReady(): Promise<void> {
     if (this.ready) return;
-    this.preparing ??= this.prepare();
+    const preparing = (this.preparing ??= this.prepare());
     try {
-      await this.preparing;
+      await preparing;
     } finally {
-      if (this.ready) this.preparing = undefined;
+      if (this.preparing === preparing) this.preparing = undefined;
     }
   }
 

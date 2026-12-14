@@ -189,4 +189,43 @@ describe("relay startup ordering", () => {
     client.dispose();
     await expect(completion).rejects.toThrow("worker client disposed");
   });
+
+  it("retries readiness after a failed handshake instead of caching the rejection", async () => {
+    let isReadyPosts = 0;
+    let respond = false;
+    const listeners = new Set<(event: { data: unknown }) => void>();
+    const channel: BroadcastChannelLike = {
+      postMessage: (message) => {
+        const envelope = message as WorkerEnvelope;
+        if (envelope.msg.name !== MSG.worker.IsReady) return;
+        isReadyPosts += 1;
+        if (!respond) return;
+        queueMicrotask(() => {
+          for (const listener of [...listeners]) {
+            listener({
+              data: {
+                channel: Channel.FromWorkerToService,
+                msg: { name: MSG.worker.IsReadySuccess, data: null },
+              },
+            });
+          }
+        });
+      },
+      addEventListener: (_type, listener) => listeners.add(listener),
+      removeEventListener: (_type, listener) => listeners.delete(listener),
+      close: () => undefined,
+    };
+    const client = new WorkerClient({
+      channel,
+      offscreen: { ensureDocument: async () => undefined },
+      offscreenUrl: "chrome-extension://fake/factory/factory.html",
+      readyTimeoutMs: 20,
+    });
+    await expect(client.ensureReady()).rejects.toThrow("Timed out waiting for the worker to start");
+    respond = true;
+    await client.ensureReady();
+    expect(isReadyPosts).toBe(2);
+    expect(client.isReady()).toBe(true);
+    client.dispose();
+  });
 });
