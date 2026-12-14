@@ -472,13 +472,75 @@ export async function handleMediaStreamRequest(
   }
 }
 
+/** Fetch a manifest text with the page's own credentials and CORS allowances. */
+export async function fetchPlaylistTextInPage(
+  href: string,
+): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(href, {
+      credentials: "include",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
+    const bytes = await response.arrayBuffer();
+    if (bytes.byteLength > 8 * 1024 * 1024) {
+      return { ok: false, error: "manifest exceeds size limit" };
+    }
+    return { ok: true, text: new TextDecoder().decode(bytes) };
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Fetch a media segment with the page's credentials and CORS allowances. */
+export async function fetchBytesInPage(
+  href: string,
+): Promise<{ ok: true; base64: string } | { ok: false; error: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const response = await fetch(href, {
+      credentials: "include",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > 16 * 1024 * 1024) {
+      return { ok: false, error: "segment exceeds size limit" };
+    }
+    return { ok: true, base64: bytesToBase64(bytes) };
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface RuntimeLike {
   /** Extension id; it disappears from an orphaned content-script context after a reload. */
   readonly id?: string;
   sendMessage(message: Envelope): Promise<unknown>;
   onMessage: {
-    addListener(listener: (message: unknown) => void): void;
-    removeListener(listener: (message: unknown) => void): void;
+    addListener(
+      listener: (
+        message: unknown,
+        sender?: unknown,
+        sendResponse?: (response: unknown) => void,
+      ) => boolean | void,
+    ): void;
+    removeListener(
+      listener: (
+        message: unknown,
+        sender?: unknown,
+        sendResponse?: (response: unknown) => void,
+      ) => boolean | void,
+    ): void;
   };
 }
 
@@ -685,9 +747,25 @@ export function installContentBridge(
     }
   };
 
-  const onServiceMessage = (message: unknown): void => {
+  const onServiceMessage = (
+    message: unknown,
+    _sender?: unknown,
+    sendResponse?: (response: unknown) => void,
+  ): boolean | void => {
     const envelope = message as Envelope;
     if (envelope?.channel !== Channel.FromServiceToInjected) return;
+    if (envelope.msg?.name === RELAY_MESSAGES.MediaPlaylistRequest) {
+      const data = envelope.msg.data as { url?: unknown };
+      if (typeof data?.url !== "string" || sendResponse === undefined) return;
+      void fetchPlaylistTextInPage(data.url).then((result) => sendResponse(result));
+      return true;
+    }
+    if (envelope.msg?.name === RELAY_MESSAGES.MediaBytesRequest) {
+      const data = envelope.msg.data as { url?: unknown };
+      if (typeof data?.url !== "string" || sendResponse === undefined) return;
+      void fetchBytesInPage(data.url).then((result) => sendResponse(result));
+      return true;
+    }
     if (envelope.msg?.name === RELAY_MESSAGES.MediaStreamRequest) {
       const data = envelope.msg.data as { request_id?: unknown; url?: unknown };
       if (typeof data?.request_id !== "string" || typeof data?.url !== "string") return;

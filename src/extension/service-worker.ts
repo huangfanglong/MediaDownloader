@@ -50,6 +50,7 @@ import { declaredSize, isRangeBoundCdn } from "../transfer/ranged.js";
 import { checkRangeResponse } from "../transfer/range-integrity.js";
 import {
   isSafeManifestUrl,
+  isSafeManifestChildUrl,
   manifestEnrichmentAllowed,
   observedRequestKey,
 } from "../transfer/url-safety.js";
@@ -329,6 +330,8 @@ export class MediaDownloaderService {
             .then((root) => root ? removeStagedFile(root, outcome.internal_filename as string) : undefined)
             .catch(() => undefined);
         },
+        onFetchText: (request) => this.fetchTextViaPage(request.download_id, request.url),
+        onFetchBytes: (request) => this.fetchBytesViaPage(request.download_id, request.url),
       });
     this.refreshRemoteRuleset = options.refreshRemoteRuleset === true;
 
@@ -1808,6 +1811,88 @@ export class MediaDownloaderService {
       clearTimeout(timer);
       this.relayRequests.delete(requestId);
     }
+  }
+
+  /** Fetch a manifest in the originating page context when the offscreen worker is rejected. */
+  private async fetchTextViaPage(downloadId: string, href: string): Promise<string | undefined> {
+    const entry = this.session.downloading.get(downloadId);
+    if (entry === undefined || entry.meta.tab_id === undefined) return undefined;
+    let url: URL;
+    try {
+      url = new URL(href);
+    } catch {
+      return undefined;
+    }
+    const captureOrigin =
+      entry.download_args.headers_origin !== undefined && entry.download_args.headers_origin !== ""
+        ? entry.download_args.headers_origin
+        : entry.download_args.url.origin;
+    if (!isSafeManifestChildUrl(url, captureOrigin)) return undefined;
+    try {
+      const response = await this.gateway.runtime.sendToTab(
+        entry.meta.tab_id,
+        {
+          msg: {
+            name: RELAY_MESSAGES.MediaPlaylistRequest,
+            data: { request_id: crypto.randomUUID(), url: url.href },
+          },
+          channel: Channel.FromServiceToInjected,
+        },
+        { frameId: entry.media.frame_id ?? 0 },
+      );
+      if (
+        response !== null &&
+        typeof response === "object" &&
+        (response as { ok?: unknown }).ok === true &&
+        typeof (response as { text?: unknown }).text === "string"
+      ) {
+        return (response as { text: string }).text;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  /** Fetch a media segment in the originating page context when the worker is rejected. */
+  private async fetchBytesViaPage(downloadId: string, href: string): Promise<string | undefined> {
+    const entry = this.session.downloading.get(downloadId);
+    if (entry === undefined || entry.meta.tab_id === undefined) return undefined;
+    let url: URL;
+    try {
+      url = new URL(href);
+    } catch {
+      return undefined;
+    }
+    const captureOrigin =
+      entry.download_args.headers_origin !== undefined && entry.download_args.headers_origin !== ""
+        ? entry.download_args.headers_origin
+        : entry.download_args.url.origin;
+    if (!isSafeManifestChildUrl(url, captureOrigin)) return undefined;
+    try {
+      const response = await this.gateway.runtime.sendToTab(
+        entry.meta.tab_id,
+        {
+          msg: {
+            name: RELAY_MESSAGES.MediaBytesRequest,
+            data: { url: url.href },
+          },
+          channel: Channel.FromServiceToInjected,
+        },
+        { frameId: entry.media.frame_id ?? 0 },
+      );
+      if (
+        response !== null &&
+        typeof response === "object" &&
+        (response as { ok?: unknown }).ok === true &&
+        typeof (response as { base64?: unknown }).base64 === "string"
+      ) {
+        return (response as { base64: string }).base64;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
   }
 
   /**

@@ -42,6 +42,10 @@ export interface WorkerClientOptions {
   readyTimeoutMs?: number;
   /** Clean up a result whose download was cancelled or timed out. */
   onLateOutcome?: (outcome: TransferOutcome) => void;
+  /** Fetch a manifest text in the page context when the worker request is blocked there. */
+  onFetchText?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
+  /** Fetch a media segment in the page context as base64 when the worker request is blocked. */
+  onFetchBytes?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
 }
 
 export class WorkerClient {
@@ -50,6 +54,8 @@ export class WorkerClient {
   private readonly offscreenUrl: string;
   private readonly readyTimeoutMs: number;
   private readonly onLateOutcome?: (outcome: TransferOutcome) => void;
+  private readonly onFetchText?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
+  private readonly onFetchBytes?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
   private readonly pending = new Map<string, PendingDownload>();
   private ready = false;
   private preparing?: Promise<void>;
@@ -61,6 +67,8 @@ export class WorkerClient {
     this.offscreenUrl = options.offscreenUrl;
     this.readyTimeoutMs = options.readyTimeoutMs ?? WORKER_READY_TIMEOUT_MS;
     this.onLateOutcome = options.onLateOutcome;
+    this.onFetchText = options.onFetchText;
+    this.onFetchBytes = options.onFetchBytes;
     this.listen();
   }
 
@@ -210,6 +218,61 @@ export class WorkerClient {
       const data = envelope.msg?.data;
       if (name === MSG.worker.IsReadySuccess) {
         this.ready = true;
+        return;
+      }
+      if (name === RELAY_MESSAGES.WorkerFetchTextRequest) {
+        const payload = data as { request_id?: unknown; download_id?: unknown; url?: unknown };
+        if (
+          typeof payload?.request_id !== "string" ||
+          typeof payload.download_id !== "string" ||
+          typeof payload.url !== "string"
+        ) {
+          return;
+        }
+        const requestId = payload.request_id;
+        void (async () => {
+          let text: string | undefined;
+          try {
+            text = await this.onFetchText?.({ download_id: payload.download_id as string, url: payload.url as string });
+          } catch {
+            text = undefined;
+          }
+          this.post(
+            RELAY_MESSAGES.WorkerFetchTextResult,
+            text === undefined
+              ? { request_id: requestId, ok: false, error: "page fetch unavailable" }
+              : { request_id: requestId, ok: true, text },
+          );
+        })();
+        return;
+      }
+      if (name === RELAY_MESSAGES.WorkerFetchBytesRequest) {
+        const payload = data as { request_id?: unknown; download_id?: unknown; url?: unknown };
+        if (
+          typeof payload?.request_id !== "string" ||
+          typeof payload.download_id !== "string" ||
+          typeof payload.url !== "string"
+        ) {
+          return;
+        }
+        const requestId = payload.request_id;
+        void (async () => {
+          let base64: string | undefined;
+          try {
+            base64 = await this.onFetchBytes?.({
+              download_id: payload.download_id as string,
+              url: payload.url as string,
+            });
+          } catch {
+            base64 = undefined;
+          }
+          this.post(
+            RELAY_MESSAGES.WorkerFetchBytesResult,
+            base64 === undefined
+              ? { request_id: requestId, ok: false, error: "page fetch unavailable" }
+              : { request_id: requestId, ok: true, base64 },
+          );
+        })();
         return;
       }
       if (name === MSG.worker.DownloadProgress) {

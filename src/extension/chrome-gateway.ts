@@ -74,7 +74,7 @@ const runtimeGateway = (): RuntimeGateway => {
       return () => api.runtime.onMessage.removeListener(listener);
     },
     sendToTab: async (tabId, envelope, options) => {
-      await api.tabs.sendMessage(
+      return await api.tabs.sendMessage(
         tabId,
         envelope,
         options?.frameId !== undefined ? { frameId: options.frameId } : undefined,

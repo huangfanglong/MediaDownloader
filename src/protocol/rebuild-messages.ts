@@ -58,6 +58,15 @@ export const RELAY_MESSAGES = {
   WorkerRelayChunk: "relay_chunk",
   WorkerRelayEnd: "relay_end",
   WorkerRelayAbort: "relay_abort",
+  /** Worker asks the service to fetch a manifest text in the originating page context. */
+  WorkerFetchTextRequest: "fetch_text_request",
+  WorkerFetchTextResult: "fetch_text_result",
+  WorkerFetchBytesRequest: "fetch_bytes_request",
+  WorkerFetchBytesResult: "fetch_bytes_result",
+  /** Service → content script request to fetch a manifest with page credentials. */
+  MediaPlaylistRequest: "media_playlist_request",
+  /** Service → content script request to fetch a media segment with page credentials. */
+  MediaBytesRequest: "media_bytes_request",
 } as const;
 
 export interface MediaStreamRequestData {

@@ -142,6 +142,14 @@ export class DownloadWorker {
   /** Serialises every ffmpeg job so the active-plan log marker has one owner. */
   private ffmpegTail: Promise<void> = Promise.resolve();
   private announcedReady = false;
+  private readonly pendingTextRequests = new Map<
+    string,
+    { resolve: (value: string | undefined) => void }
+  >();
+  private readonly pendingByteRequests = new Map<
+    string,
+    { resolve: (value: string | undefined) => void }
+  >();
 
   constructor(deps: DownloadWorkerDeps) {
     this.deps = deps;
@@ -182,6 +190,32 @@ export class DownloadWorker {
     const envelope = raw as { msg?: { name?: string; data?: unknown }; channel?: number };
     if (!envelope?.msg) return;
     if (envelope.channel === Channel.FromServiceToWorker) {
+      if (envelope.msg.name === RELAY_MESSAGES.WorkerFetchTextResult) {
+        const payload = envelope.msg.data as {
+          request_id?: unknown;
+          ok?: unknown;
+          text?: unknown;
+        };
+        if (typeof payload?.request_id !== "string") return;
+        const pending = this.pendingTextRequests.get(payload.request_id);
+        if (pending === undefined) return;
+        this.pendingTextRequests.delete(payload.request_id);
+        pending.resolve(payload.ok === true && typeof payload.text === "string" ? payload.text : undefined);
+        return;
+      }
+      if (envelope.msg.name === RELAY_MESSAGES.WorkerFetchBytesResult) {
+        const payload = envelope.msg.data as {
+          request_id?: unknown;
+          ok?: unknown;
+          base64?: unknown;
+        };
+        if (typeof payload?.request_id !== "string") return;
+        const pending = this.pendingByteRequests.get(payload.request_id);
+        if (pending === undefined) return;
+        this.pendingByteRequests.delete(payload.request_id);
+        pending.resolve(payload.ok === true && typeof payload.base64 === "string" ? payload.base64 : undefined);
+        return;
+      }
       if (envelope.msg.name === MSG.worker.IsReady) {
         if (this.announcedReady) {
           this.post(MSG.worker.IsReadySuccess, null, Channel.FromWorkerToService);
@@ -1342,7 +1376,7 @@ export class DownloadWorker {
       plan.headers_origin !== undefined && plan.headers_origin !== ""
         ? plan.headers_origin
         : plan.url.origin;
-    const playlistResult = await this.fetchPlaylistText(plan.url, captureOrigin, headers, signal);
+    const playlistResult = await this.fetchPlaylistText(plan.download_id, plan.url, captureOrigin, headers, signal);
     if (playlistResult.tag === "Err") {
       // fetchPlaylistText now returns "user_abort" for aborted requests
       return err(playlistResult.error);
@@ -1360,7 +1394,7 @@ export class DownloadWorker {
     if (parsed.kind === "master") {
       const variant = parsed.variants[0];
       if (!variant) return err("empty master playlist");
-      const media = await this.fetchPlaylistText(variant.uri, captureOrigin, headers, signal);
+      const media = await this.fetchPlaylistText(plan.download_id, variant.uri, captureOrigin, headers, signal);
       if (media.tag === "Err") return media;
       parsed = parsePlaylist(media.value, variant.uri);
       if (parsed.kind === "invalid") return err(parsed.reason);
@@ -1536,14 +1570,29 @@ export class DownloadWorker {
           throw new Error("Encrypted HLS is not supported by this rebuild");
         }
         // wrap segment fetch in withSegmentRetry (5 attempts, 0/500/1000/1500ms backoff)
-        const response = await withSegmentRetry(async () => {
-          return fetchBytes(
+        const fetchSegment = () =>
+          fetchBytes(
             this.deps.fetchImpl,
             descriptor.url,
             { headers: descriptor.requestHeaders, ...(descriptor.range ? { range: descriptor.range } : {}) },
             { signal, maxBytes: this.limits.maxSegmentBytes, redirect: "error" },
           );
-        }, signal);
+        let response = await (async () => {
+          const first = await fetchSegment();
+          if (
+            first.tag === "Err" &&
+            first.error.kind === "http" &&
+            (first.error.status === 401 || first.error.status === 403 || first.error.status === 416)
+          ) {
+            const viaPage = await this.requestPageBytes(plan.download_id, descriptor.url, signal);
+            if (viaPage !== undefined) {
+              return ok({ bytes: decodeBase64(viaPage), status: 200 });
+            }
+          }
+          if (first.tag === "Ok") return first;
+          if (first.error.kind === "aborted" || first.error.kind === "too_large") return first;
+          return withSegmentRetry(fetchSegment, signal);
+        })();
         if (response.tag === "Err") {
           // An over-ceiling body is not a transient failure and must not be skipped like one: the
           // saved file would be missing a segment while still reported as complete. Stop instead.
@@ -1636,6 +1685,7 @@ export class DownloadWorker {
   }
 
   private async fetchPlaylistText(
+    downloadId: string,
     url: URL,
     captureOrigin: string,
     headers: Headers,
@@ -1662,10 +1712,81 @@ export class DownloadWorker {
       if (response.error.kind === "aborted") {
         return err("user_abort");
       }
-      return err(response.error.message ?? "manifest fetch failed");
+      if (response.error.kind !== "too_large") {
+        // Some CDNs reject extension-originated requests but accept the page's own fetch.
+        const viaPage = await this.requestPagePlaylist(downloadId, url.href, signal);
+        if (viaPage !== undefined) {
+          console.info(
+            "[media-downloader] fetched",
+            url.hostname,
+            "manifest through the page context after",
+            response.error.kind === "http" ? `HTTP ${response.error.status}` : response.error.kind,
+          );
+          return ok(viaPage);
+        }
+      }
+      const status =
+        response.error.kind === "http" && response.error.status !== undefined
+          ? ` (HTTP ${response.error.status})`
+          : "";
+      return err(`${response.error.message ?? "manifest fetch failed"}${status}`);
     }
 
     return ok(new TextDecoder().decode(response.value.bytes));
+  }
+
+  /** Ask the service to fetch a manifest text through the originating page frame. */
+  private requestPagePlaylist(
+    downloadId: string,
+    href: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined);
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const finish = (value: string | undefined): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.pendingTextRequests.delete(requestId);
+        resolve(value);
+      };
+      const onAbort = (): void => finish(undefined);
+      const timer = setTimeout(() => finish(undefined), 20_000);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pendingTextRequests.set(requestId, { resolve: finish });
+      this.post(
+        RELAY_MESSAGES.WorkerFetchTextRequest,
+        { request_id: requestId, download_id: downloadId, url: href },
+        Channel.FromWorkerToService,
+      );
+    });
+  }
+
+  /** Ask the service to fetch a segment through the originating page frame. */
+  private requestPageBytes(
+    downloadId: string,
+    href: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined);
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const finish = (value: string | undefined): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.pendingByteRequests.delete(requestId);
+        resolve(value);
+      };
+      const onAbort = (): void => finish(undefined);
+      const timer = setTimeout(() => finish(undefined), 30_000);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pendingByteRequests.set(requestId, { resolve: finish });
+      this.post(
+        RELAY_MESSAGES.WorkerFetchBytesRequest,
+        { request_id: requestId, download_id: downloadId, url: href },
+        Channel.FromWorkerToService,
+      );
+    });
   }
 
   private emitProgress(downloadId: string, progress: DownloadProgress): void {
@@ -1752,6 +1873,15 @@ function ivFromHex(hex: string): Uint8Array {
   const bytes = new Uint8Array(16);
   for (let i = 0; i < Math.min(16, clean.length / 2); i++) {
     bytes[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function decodeBase64(value: string): Uint8Array {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
   }
   return bytes;
 }
