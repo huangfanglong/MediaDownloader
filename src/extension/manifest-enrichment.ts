@@ -1,7 +1,7 @@
 import type { MediaItem, PlaylistEntry, SubtitleTrack } from "../core/types.js";
 import type { DiscoveryEngine } from "../discovery/engine.js";
 import { mimeToDemuxer } from "../discovery/classify.js";
-import { parsePlaylist } from "../manifests/hls.js";
+import { parsePlaylist, selectAudioRendition } from "../manifests/hls.js";
 import { parseMpd } from "../manifests/dash.js";
 import { looksLikeJsonText, parseJsonMediaManifest, type JsonMediaManifest } from "../manifests/json-manifest.js";
 import { probeMpegTsVideoSize } from "../manifests/ts-probe.js";
@@ -66,6 +66,10 @@ export class ManifestEnrichment {
     private readonly fetchImpl: FetchLike,
     private readonly engine: DiscoveryEngine,
     now: () => number,
+    private readonly audioPreferences: () => {
+      strategy: "original" | "user_language";
+      languages: ReadonlySet<string>;
+    } = () => ({ strategy: "original", languages: new Set<string>() }),
   ) {
     this.hlsQualityCache = new BoundedCache(100, 300_000, undefined, now);
   }
@@ -133,9 +137,10 @@ export class ManifestEnrichment {
         )
       : ({ hasDrm: false } as VariantProbe);
     const entries: PlaylistEntry[] = parsed.variants.map((variant) => {
-      const rendition = parsed.audioRenditions.find(
-        (candidate) => candidate.group === variant.audioGroup && candidate.uri !== undefined,
+      const group = parsed.audioRenditions.filter(
+        (candidate) => candidate.group === variant.audioGroup,
       );
+      const rendition = selectAudioRendition(group, this.audioPreferences());
       const audioUri = rendition?.uri ?? false;
       return {
         demuxer: variant.demuxer ?? "mp4",

@@ -299,7 +299,10 @@ export class MediaDownloaderService {
     };
     this.engine = new DiscoveryEngine({ flags: gate, now: this.now });
     this.headerReplay = new HeaderReplay(this.gateway.network, this.now);
-    this.manifests = new ManifestEnrichment(this.fetchImpl, this.engine, this.now);
+    this.manifests = new ManifestEnrichment(this.fetchImpl, this.engine, this.now, () => ({
+      strategy: this.settings.preferred_audio_strategy,
+      languages: this.settings.preferred_audio_languages,
+    }));
     this.tabHealing = new TabHealing(this.gateway);
     this.queue =
       options.queue ??
