@@ -72,4 +72,41 @@ describe("worker relay plan gate", () => {
     expect(String((error?.msg.data as { error?: string }).error)).toContain("single-source progressive");
     expect(opfs.files.size).toBe(0);
   });
+
+  it("rejects a relay whose staged bytes do not reach the declared total", async () => {
+    const posted: Array<{ msg: { name: string; data: unknown } }> = [];
+    const listeners: Array<(event: { data: unknown }) => void> = [];
+    const channel: BroadcastChannelLike = {
+      postMessage: (message) => posted.push(message as never),
+      addEventListener: (_type, listener) => listeners.push(listener as never),
+      removeEventListener: () => undefined,
+      close: () => undefined,
+    };
+    const opfs = createFakeOpfs();
+    const worker = new DownloadWorker({
+      channel,
+      fetchImpl: (async () => ({ status: 500, ok: false, body: null })) as never,
+      openRoot: async () => opfs.root,
+    });
+    worker.start();
+    const send = (name: string, data: unknown): void => {
+      for (const listener of listeners) {
+        listener({ data: { msg: { name, data }, channel: Channel.FromServiceToWorker } });
+      }
+    };
+    send(RELAY_MESSAGES.WorkerRelayStart, { download_args: encode(basePlan) });
+    send(RELAY_MESSAGES.WorkerRelayChunk, {
+      download_id: basePlan.download_id,
+      data: new Uint8Array(1100).fill(7),
+      total_bytes: 2000,
+    });
+    send(RELAY_MESSAGES.WorkerRelayEnd, { download_id: basePlan.download_id });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const error = posted.find((message) => message.msg.name === "download_error");
+    expect(error?.msg.data).toMatchObject({
+      download_id: basePlan.download_id,
+      error: "relayed response ended at 1100 of 2000 bytes",
+    });
+    expect(posted.some((message) => message.msg.name === "download_result")).toBe(false);
+  });
 });

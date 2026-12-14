@@ -313,6 +313,16 @@ export class DownloadWorker {
     if (!entry) return;
     this.relay.delete(payload.download_id);
     try {
+      if (entry.totalBytes !== undefined && entry.bytes !== entry.totalBytes) {
+        const detail = `relayed response ended at ${entry.bytes} of ${entry.totalBytes} bytes`;
+        await entry.staged.abort().catch(() => undefined);
+        this.post(
+          MSG.worker.DownloadError,
+          { download_id: payload.download_id, error: detail },
+          Channel.FromWorkerToService,
+        );
+        return;
+      }
       if (entry.bytes < MIN_OUTPUT_BYTES) {
         const detail = `relayed response too small (${entry.bytes} bytes)`;
         console.warn("[media-downloader] relay too small", detail);

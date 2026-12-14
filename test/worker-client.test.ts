@@ -143,3 +143,50 @@ describe("worker result correlation", () => {
     client.dispose();
   });
 });
+
+describe("relay startup ordering", () => {
+  it("posts relay_start only after readiness and before exposing chunks to the worker", async () => {
+    const names: string[] = [];
+    let emitReady: (() => void) | undefined;
+    const listeners = new Set<(event: { data: unknown }) => void>();
+    const channel: BroadcastChannelLike = {
+      postMessage: (message) => {
+        const envelope = message as WorkerEnvelope;
+        names.push(envelope.msg.name);
+        if (envelope.msg.name === MSG.worker.IsReady) {
+          queueMicrotask(() => emitReady?.());
+        }
+      },
+      addEventListener: (_type, listener) => listeners.add(listener),
+      removeEventListener: (_type, listener) => listeners.delete(listener),
+      close: () => undefined,
+    };
+    let releaseDocument!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseDocument = resolve; });
+    const client = new WorkerClient({
+      channel,
+      offscreen: { ensureDocument: async () => { await gate; } },
+      offscreenUrl: "chrome-extension://fake/factory/factory.html",
+      readyTimeoutMs: 1000,
+    });
+    emitReady = () => {
+      for (const listener of [...listeners]) {
+        listener({
+          data: {
+            channel: Channel.FromWorkerToService,
+            msg: { name: MSG.worker.IsReadySuccess, data: null },
+          },
+        });
+      }
+    };
+
+    const opening = client.openStreamDownload(plan);
+    await Promise.resolve();
+    expect(names).not.toContain("relay_start");
+    releaseDocument();
+    const { completion } = await opening;
+    expect(names[names.length - 1]).toBe("relay_start");
+    client.dispose();
+    await expect(completion).rejects.toThrow("worker client disposed");
+  });
+});

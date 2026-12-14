@@ -1537,10 +1537,17 @@ export class MediaDownloaderService {
     }
     const requestId = crypto.randomUUID();
     this.relayRequests.set(requestId, { downloadId: plan.download_id });
-    const completion = this.worker.streamDownload(
-      plan,
-      (progress) => this.onProgress(plan.download_id, progress),
-    );
+    let completion: Promise<TransferOutcome>;
+    try {
+      completion = (
+        await this.openWorkerRelay(plan, (progress) =>
+          this.onProgress(plan.download_id, progress),
+        )
+      ).completion;
+    } catch (error) {
+      this.relayRequests.delete(requestId);
+      return { tag: "Err", error: extractWorkerError(error) };
+    }
     completion.catch(() => undefined);
     const timer = setTimeout(() => {
       console.warn("[media-downloader] page relay timed out");
@@ -1585,7 +1592,12 @@ export class MediaDownloaderService {
     plan: DownloadPlan,
     signal: AbortSignal,
   ): Promise<Result<TransferOutcome, string>> {
-    const completion = this.worker.streamDownload(plan);
+    let completion: Promise<TransferOutcome>;
+    try {
+      completion = (await this.openWorkerRelay(plan)).completion;
+    } catch (error) {
+      return { tag: "Err", error: extractWorkerError(error) };
+    }
     completion.catch(() => undefined);
     const chunkSize = 2 * 1024 * 1024;
     const total = declaredSize(plan.url);
@@ -1633,7 +1645,7 @@ export class MediaDownloaderService {
         if (verdict.tag === "Err") {
           return { tag: "Err", error: `range response rejected: ${verdict.reason}` };
         }
-        this.worker.sendRelayChunk(plan.download_id, bytes);
+        this.worker.sendRelayChunk(plan.download_id, bytes, total);
         offset += bytes.byteLength;
         if (total !== undefined) {
           // The panel renders 0..100; keep the last chunk at 99 so it cannot claim completion
@@ -1666,6 +1678,23 @@ export class MediaDownloaderService {
         this.worker.abortRelay(plan.download_id);
       }
     }
+  }
+
+  /** Start a worker relay only after the worker exists and has received relay_start. */
+  private async openWorkerRelay(
+    plan: DownloadPlan,
+    onProgress?: (progress: DownloadProgress) => void,
+  ): Promise<{ completion: Promise<TransferOutcome> }> {
+    const worker = this.worker as WorkerClient & {
+      openStreamDownload?: (
+        plan: DownloadPlan,
+        onProgress?: (progress: DownloadProgress) => void,
+      ) => Promise<{ completion: Promise<TransferOutcome> }>;
+    };
+    if (typeof worker.openStreamDownload === "function") {
+      return worker.openStreamDownload(plan, onProgress);
+    }
+    return { completion: this.worker.streamDownload(plan, onProgress) };
   }
 
   /** Remember a URL the browser actually requested in a tab (bounded, per-tab). */

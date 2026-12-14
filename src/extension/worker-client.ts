@@ -128,6 +128,27 @@ export class WorkerClient {
     onProgress?: (progress: DownloadProgress) => void,
   ): Promise<TransferOutcome> {
     await this.ensureReady();
+    return this.startStreamDownload(plan, onProgress);
+  }
+
+  /**
+   * Await worker readiness, then post relay_start and return the completion promise.
+   *
+   * Callers must not post chunks until this resolves: BroadcastChannel preserves per-sender
+   * order only, and the worker drops chunks that arrive before relay_start.
+   */
+  async openStreamDownload(
+    plan: DownloadPlan,
+    onProgress?: (progress: DownloadProgress) => void,
+  ): Promise<{ completion: Promise<TransferOutcome> }> {
+    await this.ensureReady();
+    return { completion: this.startStreamDownload(plan, onProgress) };
+  }
+
+  private startStreamDownload(
+    plan: DownloadPlan,
+    onProgress?: (progress: DownloadProgress) => void,
+  ): Promise<TransferOutcome> {
     const completion = new Promise<TransferOutcome>((resolve, reject) => {
       this.pending.set(plan.download_id, { resolve, reject, onProgress });
     });
