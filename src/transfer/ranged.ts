@@ -36,6 +36,8 @@ export interface RangedFetchResult {
 export interface RangedFetchOptions {
   chunkSize?: number;
   signal?: AbortSignal;
+  /** Redirect handling applied to every chunk request. */
+  redirect?: RequestRedirect;
   onBytes?: (fetched: number, total: number | undefined) => void;
   onChunk?: (chunk: Uint8Array) => void | Promise<void>;
   /**
@@ -100,7 +102,7 @@ export async function fetchRanged(
           fetchImpl,
           url.href,
           { headers, range: `bytes=${offset}-${end}` },
-          { signal: options.signal, ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}) },
+          { signal: options.signal, ...(options.redirect === undefined ? {} : { redirect: options.redirect }), ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}) },
         ),
       {
         maxAttempts: CHUNK_ATTEMPTS,

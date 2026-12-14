@@ -403,6 +403,7 @@ export class DownloadWorker {
     if (isRangeBoundCdn(url)) {
       const ranged = await fetchRanged(this.deps.fetchImpl, url, headers, {
         signal,
+        redirect: "error",
         onBytes: (fetched, total) => onProgress?.(fetched, total),
         maxBytes: this.limits.maxTrackBytes,
       });
@@ -418,6 +419,7 @@ export class DownloadWorker {
       { headers },
       {
         signal,
+        redirect: "error",
         maxBytes: this.limits.maxTrackBytes,
         onTotalSize: (total) => {
           onProgress?.(0, total);
@@ -487,6 +489,7 @@ export class DownloadWorker {
       if (isRangeBoundCdn(plan.url)) {
         const ranged = await fetchRanged(this.deps.fetchImpl, plan.url, headers, {
           signal,
+          redirect: "error",
           onChunk,
           onBytes: (fetched) => {
             this.emitProgress(plan.download_id, downloadingProgress(fetched));
@@ -503,7 +506,7 @@ export class DownloadWorker {
           this.deps.fetchImpl,
           directUrl,
           { headers },
-          { signal, onChunk, onTotalSize },
+          { signal, onChunk, onTotalSize, redirect: "error" },
         );
         if (
           fetched.tag === "Err" &&
@@ -516,7 +519,7 @@ export class DownloadWorker {
             this.deps.fetchImpl,
             directUrl,
             { headers, range: "bytes=0-" },
-            { signal, onChunk, onTotalSize },
+            { signal, onChunk, onTotalSize, redirect: "error" },
           );
         }
         if (fetched.tag === "Err") {
@@ -589,6 +592,7 @@ export class DownloadWorker {
       if (isRangeBoundCdn(url)) {
         const ranged = await fetchRanged(this.deps.fetchImpl, url, headers, {
           signal,
+          redirect: "error",
           onChunk,
           onBytes: (fetched, reportedTotal) => {
             totalSize = reportedTotal;
@@ -607,6 +611,7 @@ export class DownloadWorker {
           { headers },
           {
             signal,
+            redirect: "error",
             onChunk: async (chunk) => {
               await onChunk(chunk);
               onProgress?.(total, totalSize);
@@ -1495,7 +1500,7 @@ export class DownloadWorker {
             this.deps.fetchImpl,
             descriptor.url,
             { headers: descriptor.requestHeaders, ...(descriptor.range ? { range: descriptor.range } : {}) },
-            { signal, maxBytes: this.limits.maxSegmentBytes },
+            { signal, maxBytes: this.limits.maxSegmentBytes, redirect: "error" },
           );
         }, signal);
         if (response.tag === "Err") {
@@ -1607,7 +1612,7 @@ export class DownloadWorker {
         this.deps.fetchImpl,
         url.href,
         { headers: scoped },
-        { signal, maxBytes: MAX_HLS_MANIFEST_BYTES },
+        { signal, maxBytes: MAX_HLS_MANIFEST_BYTES, redirect: "error" },
       );
     }, signal);
 

@@ -1642,7 +1642,7 @@ export class MediaDownloaderService {
           { headers: headersForPlan(plan.headers), range: `bytes=${offset}-${end}` },
           // A later chunk can never legitimately exceed the requested range, so cap what is read
           // into memory before the integrity check can reject it.
-          { signal, ...(offset > 0 ? { maxBytes: chunkSize } : {}) },
+          { signal, redirect: "error", ...(offset > 0 ? { maxBytes: chunkSize } : {}) },
         );
         if (fetched.tag === "Err") {
           // An abort is the user cancelling, not a CDN failure; report it structurally so the
