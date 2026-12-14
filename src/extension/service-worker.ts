@@ -1970,6 +1970,10 @@ export class MediaDownloaderService {
     this.pendingDownloadNames.addId(downloadId, request.filename, request.url);
     // Registered while the save runs so the panel's Cancel can reach the browser-level copy.
     this.activeBrowserSaveIds.set(plan.download_id, downloadId);
+    if (this.userCancelled.has(plan.download_id)) {
+      // Cancel landed between the download call and id registration: stop the browser copy now.
+      await this.gateway.downloads.cancel(downloadId).catch(() => undefined);
+    }
     const terminal = await this.waitForDownload(downloadId);
     this.activeBrowserSaveIds.delete(plan.download_id);
     const mapped = mapDownloadTerminalState(terminal);
