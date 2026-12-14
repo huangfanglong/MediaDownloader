@@ -120,16 +120,26 @@ export class ManifestEnrichment {
       return;
     }
 
-    const firstVariant = parsed.variants[0];
-    const probeController = new AbortController();
-    const probe = firstVariant
-      ? await withTimeout(
-          this.fetchVariantProbe(firstVariant.uri, manifestUrl, item.sent_headers, probeController.signal),
+    const probeVariants = parsed.variants
+      .filter(
+        (variant, index, all) =>
+          all.findIndex((candidate) => candidate.uri.href === variant.uri.href) === index,
+      )
+      .slice(0, 16);
+    const probes = await Promise.all(
+      probeVariants.map(async (variant) => {
+        const controller = new AbortController();
+        return withTimeout(
+          this.fetchVariantProbe(variant.uri, manifestUrl, item.sent_headers, controller.signal),
           5000,
           { hasDrm: false } as VariantProbe,
-          () => probeController.abort(),
-        )
-      : ({ hasDrm: false } as VariantProbe);
+          () => controller.abort(),
+        );
+      }),
+    );
+    const probe = probes[0] ?? ({ hasDrm: false } as VariantProbe);
+    const hasDrm = probes.some((candidate) => candidate.hasDrm);
+    const probeExtension = probes.find((candidate) => candidate.extension !== undefined)?.extension;
     const entries: PlaylistEntry[] = parsed.variants.map((variant) => {
       const group = parsed.audioRenditions.filter(
         (candidate) => candidate.group === variant.audioGroup,
@@ -156,8 +166,8 @@ export class ManifestEnrichment {
     this.engine.attachPlaylist(tabId, item.hash, entries, {
       type: "m3u8_playlist",
       ...(probe.duration !== undefined ? { duration: probe.duration } : {}),
-      ...(probe.extension !== undefined ? { extension: probe.extension } : {}),
-      has_drm: probe.hasDrm,
+      ...(probeExtension !== undefined ? { extension: probeExtension } : {}),
+      has_drm: hasDrm,
       manifestText: text,
       ...(subtitles.length > 0 ? { subtitles } : {}),
     });
