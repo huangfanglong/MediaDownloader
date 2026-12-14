@@ -13,6 +13,8 @@ import { Channel } from "../src/protocol/channels.js";
 import { MSG } from "../src/protocol/messages.js";
 import { REBUILD_MESSAGES } from "../src/protocol/rebuild-messages.js";
 import type { Envelope } from "../src/extension/gateways.js";
+import { decode } from "../src/protocol/serde.js";
+import type { MediaItem } from "../src/core/types.js";
 
 /** Minimal BroadcastChannel double (jsdom and Node disagree about Event classes). */
 function createFakeChannel() {
@@ -104,6 +106,8 @@ describe("YouTube InnerTube adapter (SABR-era fix)", () => {
     expect(youtubeVideoId("https://www.youtube.com/watch?v=abc123")).toBe("abc123");
     expect(youtubeVideoId("https://youtu.be/xyz789")).toBe("xyz789");
     expect(youtubeVideoId("https://www.youtube.com/shorts/Sh0rt5")).toBe("Sh0rt5");
+    expect(youtubeVideoId("https://www.youtube.com/live/Live12345")).toBe("Live12345");
+    expect(youtubeVideoId("https://www.youtube.com/embed/Embed12345")).toBe("Embed12345");
     expect(youtubeVideoId("https://example.com/watch?v=abc")).toBeUndefined();
   });
 
@@ -359,6 +363,37 @@ describe("focused media selection (QOL parity)", () => {
 });
 
 describe("stable YouTube identity (duplicate row regression)", () => {
+  it("uses the current SPA URL for identity after history navigation", () => {
+    const sent: Envelope[] = [];
+    const runtime = {
+      sendMessage: async (message: Envelope) => {
+        sent.push(message);
+      },
+      onMessage: { addListener: () => undefined, removeListener: () => undefined },
+    };
+    const channel = createFakeChannel();
+    window.history.pushState({}, "", "/watch?v=first111");
+    const dispose = installContentBridge(runtime, window.location.href, channel.port);
+    window.history.pushState({}, "", "/watch?v=second222");
+    const hint = {
+      url: "https://rr1---sn-x.googlevideo.com/videoplayback?id=o-A1&itag=136&sig=s",
+      source: "player-response",
+      kind: "file",
+    } as const;
+    channel.emit({
+      channel: Channel.FromUntrustedInjectedToTrusted,
+      msg: {
+        name: "on_media_hints",
+        data: { hints: [hint], referer: window.location.href },
+      },
+    });
+    const mediaMessage = sent.find((message) => message.msg.name === MSG.injectedToService.OnMedia);
+    const item = decode((mediaMessage?.msg.data as { media: unknown }).media) as MediaItem;
+    expect(item.initiator?.href).toBe(window.location.href);
+    expect(item.hash).toBe(itemFromHint(hint, window.location.href)?.hash);
+    dispose();
+  });
+
   it("hashes the same video/itags equally across rotated signed URLs", () => {
     const page = "https://www.youtube.com/watch?v=abc123";
     const first = itemFromHint(

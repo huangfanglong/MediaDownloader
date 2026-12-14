@@ -48,7 +48,7 @@ export function youtubeMediaIdentity(initiator: URL): string | undefined {
     }
     let videoId = initiator.searchParams.get("v") ?? undefined;
     if (videoId === undefined) {
-      const shorts = /\/shorts\/([\w-]{6,})/u.exec(initiator.pathname);
+      const shorts = /\/(?:shorts|live|embed|v)\/([\w-]{6,})/u.exec(initiator.pathname);
       if (shorts?.[1] !== undefined) videoId = shorts[1];
       else if (/(^|\.)youtu\.be$/u.test(initiator.hostname)) videoId = initiator.pathname.split("/")[1];
     }
@@ -442,7 +442,8 @@ export function installContentBridge(
   const lastSentAt = new Map<string, number>();
   const lastSentVariants = new Map<string, number>();
   const REPORT_REFRESH_MS = 15_000;
-  let seenHref = globalThis.location?.href ?? "";
+  const initialLocationHref = globalThis.location?.href ?? "";
+  let seenHref = initialLocationHref;
   let lastFocusedSignature = "";
   /** Guard against the same relay request being delivered twice to this frame. */
   const activeRelayRequests = new Set<string>();
@@ -541,7 +542,8 @@ export function installContentBridge(
     if (envelope?.channel !== Channel.FromUntrustedInjectedToTrusted) return;
     if (envelope.msg?.name !== PAGE_ON_MEDIA_HINTS) return;
     // The service clears a tab's media on navigation; re-arm playback of the same URL after it.
-    const currentHref = globalThis.location?.href ?? "";
+    const liveHref = globalThis.location?.href ?? "";
+    const currentHref = liveHref !== initialLocationHref && liveHref !== "" ? liveHref : pageUrl;
     if (currentHref !== seenHref) {
       seenHref = currentHref;
       lastSentAt.clear();
@@ -555,6 +557,20 @@ export function installContentBridge(
       focus_active?: boolean;
       focused_urls?: unknown;
     };
+    // A response produced for the previous page must not leak into the new SPA page. Malformed
+    // or oversized referers are just untrusted page input; the field-level sanitizer handles them.
+    if (
+      typeof data.referer === "string" &&
+      data.referer.length <= MAX_CAPTURED_URL_LENGTH &&
+      data.referer !== currentHref
+    ) {
+      try {
+        const refererUrl = new URL(data.referer);
+        if (refererUrl.protocol === "http:" || refererUrl.protocol === "https:") return;
+      } catch {
+        // Ignore malformed referers here; they are dropped by the field sanitizer below.
+      }
+    }
     const focusedUrls = Array.isArray(data.focused_urls)
       ? data.focused_urls
           .filter((value): value is string => typeof value === "string" && value.length <= MAX_CAPTURED_URL_LENGTH)
@@ -587,7 +603,7 @@ export function installContentBridge(
           ...(hint.referer === undefined && pageReferer !== undefined ? { referer: pageReferer } : {}),
           ...(hint.title === undefined && pageTitle !== undefined ? { title: pageTitle } : {}),
         },
-        pageUrl,
+        currentHref,
       );
       if (!item) continue;
       const now = Date.now();

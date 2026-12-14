@@ -1069,7 +1069,7 @@ export class MediaDownloaderService {
           return;
         }
         case REBUILD_MESSAGES.MediaFocus: {
-          if (senderTabId !== undefined) {
+          if (senderTabId !== undefined && (senderFrameId ?? 0) === 0) {
             const urls = Array.isArray((data as { urls?: unknown })?.urls)
               ? ((data as { urls: unknown[] }).urls.filter(
                   (value): value is string => typeof value === "string" && value.length <= MAX_CAPTURED_URL_LENGTH,

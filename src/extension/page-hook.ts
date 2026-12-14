@@ -994,6 +994,7 @@ export function applyFocusToHints(hints: PageMediaHint[], focusUrls: readonly st
 
 let pageChannel: BroadcastChannel | undefined;
 let hintPushTimer: ReturnType<typeof setTimeout> | undefined;
+let hintRequestGeneration = 0;
 
 /** Push hints without waiting for the content script's poll (play/visibility resume). */
 function scheduleHintPush(): void {
@@ -1031,9 +1032,11 @@ export function installPageHook(): void {
 }
 
 async function respondWithHints(channel: BroadcastChannel): Promise<void> {
+  const generation = ++hintRequestGeneration;
   const pageUrl = globalThis.location?.href ?? "";
   try {
     const hints = await collectHintsForPage(pageUrl, document, currentResourceEntries());
+    if (generation !== hintRequestGeneration || (globalThis.location?.href ?? "") !== pageUrl) return;
     const thumbnail = chooseThumbnail(document, pageUrl);
     if (thumbnail !== undefined) {
       for (const hint of hints) if (hint.thumbnail === undefined) hint.thumbnail = thumbnail;

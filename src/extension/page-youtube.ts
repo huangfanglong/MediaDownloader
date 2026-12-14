@@ -92,7 +92,9 @@ export function youtubeVideoId(pageUrl: string): string | undefined {
     const fromQuery = url.searchParams.get("v");
     if (fromQuery) return fromQuery;
     const shorts = /\/shorts\/([\w-]{6,})/u.exec(url.pathname);
-    return shorts?.[1];
+    if (shorts?.[1] !== undefined) return shorts[1];
+    const liveOrEmbed = /\/(?:live|embed|v)\/([\w-]{6,})/u.exec(url.pathname);
+    return liveOrEmbed?.[1];
   } catch {
     return undefined;
   }
