@@ -459,7 +459,13 @@ async function fetchBytesAttempt(
     if (totalBytes !== undefined) options.onTotalSize?.(totalBytes);
     for (;;) {
       if (signal?.aborted) return err(abortedError());
-      const read = await withDeadline(reader.read(), timeoutMs);
+      let read: { done: boolean; value?: Uint8Array } | typeof TIMED_OUT;
+      try {
+        read = await withDeadline(reader.read(), timeoutMs);
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) return err(abortedError());
+        return err(readError(error instanceof Error ? error.message : String(error)));
+      }
       if (read === TIMED_OUT) return err(timeoutError("Timeout"));
       if (read.done) break;
       const value = read.value;

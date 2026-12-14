@@ -3,6 +3,7 @@ import { DownloadWorker } from "../src/extension/download-worker.js";
 import type { BroadcastChannelLike } from "../src/extension/gateways.js";
 import type { DownloadPlan } from "../src/core/types.js";
 import type { FetchLike, FetchResponseLike } from "../src/transfer/fetch.js";
+import { fetchBytes, withRetry } from "../src/transfer/index.js";
 import { createFakeOpfs } from "./helpers/transfer-fakes.js";
 
 const channel = {
@@ -50,6 +51,38 @@ function response(body?: Uint8Array): FetchResponseLike {
 }
 
 describe("transfer fetch safety", () => {
+  it("turns a mid-body read failure into a retryable error", async () => {
+    let calls = 0;
+    const fetchImpl: FetchLike = async () => {
+      calls += 1;
+      const attempt = calls;
+      const chunks = attempt === 1 ? [new Uint8Array([1, 2])] : [new Uint8Array([3, 4, 5])];
+      let index = 0;
+      return {
+        status: 200,
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              const next = chunks[index++];
+              if (attempt === 1 && index > chunks.length) throw new TypeError("connection reset");
+              if (next === undefined) return { done: true };
+              return { done: false, value: next };
+            },
+            cancel: async () => undefined,
+          }),
+        },
+      };
+    };
+    const result = await withRetry(
+      () => fetchBytes(fetchImpl, "https://cdn.test/clip.mp4"),
+      { maxAttempts: 2 },
+    );
+    expect(result.tag).toBe("Ok");
+    expect(calls).toBe(2);
+    if (result.tag === "Ok") expect([...result.value.bytes]).toEqual([3, 4, 5]);
+  });
+
   it("refuses redirects on manifest and segment requests", async () => {
     const redirects: Array<string | undefined> = [];
     const fetchImpl: FetchLike = async (url, init) => {
