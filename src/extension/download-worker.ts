@@ -141,6 +141,7 @@ export class DownloadWorker {
   private lastFfmpegReportAt = 0;
   /** Serialises every ffmpeg job so the active-plan log marker has one owner. */
   private ffmpegTail: Promise<void> = Promise.resolve();
+  private announcedReady = false;
 
   constructor(deps: DownloadWorkerDeps) {
     this.deps = deps;
@@ -149,11 +150,17 @@ export class DownloadWorker {
   }
 
   /** Announce readiness and start serving the worker channel. */
-  start(): void {
-    this.post(MSG.worker.IsReadySuccess, null, Channel.FromWorkerToService);
+  start(announce = true): void {
     this.deps.channel.addEventListener("message", (event) => {
       void this.onMessage(event.data);
     });
+    if (announce) this.announceReady();
+  }
+
+  /** Tell waiting clients the worker can accept work. */
+  announceReady(): void {
+    this.announcedReady = true;
+    this.post(MSG.worker.IsReadySuccess, null, Channel.FromWorkerToService);
   }
 
   /**
@@ -176,7 +183,9 @@ export class DownloadWorker {
     if (!envelope?.msg) return;
     if (envelope.channel === Channel.FromServiceToWorker) {
       if (envelope.msg.name === MSG.worker.IsReady) {
-        this.post(MSG.worker.IsReadySuccess, null, Channel.FromWorkerToService);
+        if (this.announcedReady) {
+          this.post(MSG.worker.IsReadySuccess, null, Channel.FromWorkerToService);
+        }
         return;
       }
       if (envelope.msg.name === MSG.worker.Download) {
@@ -1752,22 +1761,26 @@ function ivFromHex(hex: string): Uint8Array {
  * stream forwarded into the worker's progress reporting (see `onFfmpegLog`). */
 export function bootDownloadWorker(
   channel: BroadcastChannelLike,
-  options: { ffmpeg?: FfmpegRunnerLike } = {},
+  options: { ffmpeg?: FfmpegRunnerLike; openRoot?: () => Promise<OpfsRoot | undefined> } = {},
 ): DownloadWorker {
-  // Purge staging files left behind by a crashed previous worker instance (review 2.6).
-  void openOpfsRoot()
-    .then((root) => (root ? purgeStaging(root) : 0))
-    .catch(() => undefined);
+  const openRoot = options.openRoot ?? openOpfsRoot;
   const runner: FfmpegRunnerLike =
     options.ffmpeg ??
     new FfmpegRunner(defaultVendorBase(), (line) => worker.onFfmpegLog(line));
   const worker = new DownloadWorker({
     channel,
     fetchImpl: (input, init) => fetch(input, init as RequestInit) as never,
-    openRoot: openOpfsRoot,
+    openRoot,
     ffmpeg: runner,
   });
-  worker.start();
+  // Start listening immediately, but do not announce readiness until stale staging files
+  // from a previous worker lifetime have been purged. Otherwise the first download can race
+  // the purge and have its fresh staging file deleted.
+  worker.start(false);
+  void openRoot()
+    .then((root) => (root ? purgeStaging(root) : 0))
+    .catch(() => undefined)
+    .finally(() => worker.announceReady());
   return worker;
 }
 

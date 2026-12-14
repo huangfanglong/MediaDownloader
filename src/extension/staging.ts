@@ -79,6 +79,7 @@ export class StagedFile {
   async abort(): Promise<void> {
     this.closed = true;
     try {
+      await this.pending.catch(() => undefined);
       await this.handle.close();
     } finally {
       await this.directory.removeEntry(this.name).catch(() => undefined);
