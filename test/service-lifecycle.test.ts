@@ -70,6 +70,55 @@ describe("panel + adapter integration", () => {
     expect(snapshot.media[0]?.hash).toBe("media_hash_adapter");
     service.stop();
   });
+
+  it("keeps tab metadata and downloads when the page poster URL is relative", async () => {
+    const entries = new Map<string, string | Uint8Array>([
+      ["https://cdn.test/video.mp4", new Uint8Array(4096).fill(4)],
+    ]);
+    const gateway = createFakeGateway("https://site.test/watch", entries);
+    gateway.scripting.executeInTab = (async () => ({
+      title: "Watch",
+      thumbnail: "/poster.jpg",
+    })) as never;
+    const hub = new FakeChannelHub();
+    const opfs = createFakeOpfs();
+    const worker = new DownloadWorker({ channel: hub.endpoint("worker"), fetchImpl: createFetch(entries), openRoot: async () => opfs.root });
+    worker.start();
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:relative-poster");
+    const service = new MediaDownloaderService({
+      gateway,
+      fetchImpl: createFetch(entries),
+      opfsRoot: async () => opfs.root,
+      now: () => 1_700_000_000_000,
+      workerClient: new WorkerClient({
+        channel: hub.endpoint("service"),
+        offscreen: gateway.offscreen,
+        offscreenUrl: "chrome-extension://fake/factory/factory.html",
+        readyTimeoutMs: 200,
+      }),
+    });
+    await service.start();
+    const hinted = itemFromHint(
+      { url: "https://cdn.test/video.mp4", source: "player-response", kind: "file" },
+      "https://site.test/watch",
+    ) as MediaItem;
+    await gateway.deliverToService({
+      msg: { name: MSG.injectedToService.OnMedia, data: { media: encode(hinted) } },
+      channel: Channel.FromInjectedToService,
+    } as Envelope);
+    expect(service.getSession().discovered.get(7)?.meta?.thumbnail_url?.href).toBe(
+      "https://site.test/poster.jpg",
+    );
+    await gateway.deliverToService({
+      msg: { name: MSG.contentToService.DoDownload, data: { tab_id: 7, media_hash: hinted.hash } },
+      channel: Channel.FromContentToService,
+    } as Envelope);
+    for (let attempt = 0; attempt < 100 && gateway.downloadRequestsLog.length === 0; attempt += 1) {
+      await flush();
+    }
+    expect(gateway.downloadRequestsLog).toHaveLength(1);
+    service.stop();
+  });
 });
 
 describe("MV3 lifecycle hardening", () => {

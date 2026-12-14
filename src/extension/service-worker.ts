@@ -947,7 +947,7 @@ export class MediaDownloaderService {
     const metadata = await this.gateway.scripting
       .executeInTab(
         tabId,
-        () => {
+        (forceDocTitle: boolean) => {
           const candidates: Array<{ selector: string; attribute: string }> = [
             { selector: "#vp-preview", attribute: "data-thumb" },
             { selector: "video", attribute: "poster" },
@@ -966,26 +966,37 @@ export class MediaDownloaderService {
             if (thumbnail) break;
           }
           let title: string | undefined = document.title || undefined;
-          if (!title) {
+          if (!forceDocTitle || !title) {
             const metaTitle = document.querySelector("meta[name*=':title' i], meta[property*=':title' i]");
             const content = metaTitle?.getAttribute("content");
             if (content) title = content;
           }
           return { title, thumbnail };
         },
-        [],
+        [selected.force_doc_title],
       )
       .catch(() => undefined);
     const smartnamingRule = materializeRule(selected, selectorValue, this.settings.download_directory);
+    const optionalUrl = (raw: unknown, base?: string): URL | undefined => {
+      if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
+      try {
+        return base === undefined ? new URL(raw) : new URL(raw, base);
+      } catch {
+        return undefined;
+      }
+    };
+    const pageUrl = optionalUrl(tab.url);
+    const thumbnailUrl = optionalUrl(metadata?.thumbnail, tab.url);
+    const faviconUrl = optionalUrl(tab.favIconUrl, tab.url);
     const meta: TabMeta = {
       incognito: tab.incognito ?? false,
       tab_id: tabId,
       default_action: effectiveDefaultAction(this.settings, tab.url),
       smartnaming_rule: smartnamingRule,
       ...(typeof metadata?.title === "string" ? { title: metadata.title } : {}),
-      ...(tab.url ? { url: new URL(tab.url) } : {}),
-      ...(tab.favIconUrl ? { favicon_url: new URL(tab.favIconUrl) } : {}),
-      ...(typeof metadata?.thumbnail === "string" ? { thumbnail_url: new URL(metadata.thumbnail) } : {}),
+      ...(pageUrl ? { url: pageUrl } : {}),
+      ...(faviconUrl ? { favicon_url: faviconUrl } : {}),
+      ...(thumbnailUrl ? { thumbnail_url: thumbnailUrl } : {}),
     };
     const registry = this.engine.mediaForTab(tabId);
     this.session.discovered.set(tabId, { media: new Map(registry), meta });
@@ -1132,7 +1143,7 @@ export class MediaDownloaderService {
             // Cross-origin quality metadata is probed in the page context instead (page-hook).
             await this.enrichIfNeeded(inserted, senderTabId);
             this.normaliseDetectedUrls(inserted);
-            await this.ensureTabMeta(senderTabId);
+            await this.ensureTabMeta(senderTabId).catch(() => undefined);
             this.refreshTab(senderTabId);
             await this.publish();
           }
