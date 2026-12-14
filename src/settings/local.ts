@@ -11,7 +11,7 @@
  */
 
 import type { DefaultAction } from "../core/types.js";
-import { defaultSmartnaming, loadSmartnaming, type CompiledSmartnaming } from "../naming/rules.js";
+import { defaultSmartnaming, loadSmartnaming, validateDirectory, type CompiledSmartnaming } from "../naming/rules.js";
 import {
   SETTINGS_MUTATION_KEYS,
   type AudioStrategy,
@@ -212,7 +212,14 @@ export function pruneDownloadHistory(state: PersistentSettings, now: number): bo
   const cutoff = now - state.history_days * 86_400_000;
   let changed = false;
   for (const [id, record] of state.downloaded) {
-    if (record.download_timestamp >= cutoff) continue;
+    if (
+      record !== null &&
+      typeof record === "object" &&
+      Number.isFinite(record.download_timestamp) &&
+      record.download_timestamp >= cutoff
+    ) {
+      continue;
+    }
     state.downloaded.delete(id);
     changed = true;
   }
@@ -290,21 +297,38 @@ export function applySettingsMutation(
   state: PersistentSettings,
   mutation: MutSettingsPayload,
 ): SettingsMutationResult {
+  if (mutation === null || typeof mutation !== "object") return unchanged(state);
   if ("preferred_audio_strategy" in mutation) {
+    if (mutation.preferred_audio_strategy !== "original" && mutation.preferred_audio_strategy !== "user_language") {
+      return unchanged(state);
+    }
     if (state.preferred_audio_strategy === mutation.preferred_audio_strategy) return unchanged(state);
     return { state: { ...state, preferred_audio_strategy: mutation.preferred_audio_strategy }, changed: true };
   }
   if ("preferred_audio_languages" in mutation) {
+    if (
+      !Array.isArray(mutation.preferred_audio_languages) ||
+      !mutation.preferred_audio_languages.every((value) => typeof value === "string")
+    ) {
+      return unchanged(state);
+    }
     const next = new Set(mutation.preferred_audio_languages);
     if (next.size === 0) return unchanged(state);
     if (setEquals(next, state.preferred_audio_languages)) return unchanged(state);
     return { state: { ...state, preferred_audio_languages: next }, changed: true };
   }
   if ("hide_nomedia_box" in mutation) {
+    if (typeof mutation.hide_nomedia_box !== "boolean") return unchanged(state);
     if (state.hide_nomedia_box === mutation.hide_nomedia_box) return unchanged(state);
     return { state: { ...state, hide_nomedia_box: mutation.hide_nomedia_box }, changed: true };
   }
   if ("max_concurrent_downloads" in mutation) {
+    if (
+      !Number.isInteger(mutation.max_concurrent_downloads) ||
+      mutation.max_concurrent_downloads < 1
+    ) {
+      return unchanged(state);
+    }
     if (state.max_concurrent_downloads === mutation.max_concurrent_downloads) return unchanged(state);
     return {
       state: { ...state, max_concurrent_downloads: mutation.max_concurrent_downloads },
@@ -312,6 +336,7 @@ export function applySettingsMutation(
     };
   }
   if ("show_desktop_notifications" in mutation) {
+    if (typeof mutation.show_desktop_notifications !== "boolean") return unchanged(state);
     if (state.show_desktop_notifications === mutation.show_desktop_notifications) return unchanged(state);
     return {
       state: { ...state, show_desktop_notifications: mutation.show_desktop_notifications },
@@ -319,19 +344,30 @@ export function applySettingsMutation(
     };
   }
   if ("preferred_quality" in mutation) {
+    if (
+      mutation.preferred_quality !== null &&
+      (typeof mutation.preferred_quality !== "number" ||
+        !Number.isFinite(mutation.preferred_quality) ||
+        mutation.preferred_quality < 0)
+    ) {
+      return unchanged(state);
+    }
     if (state.preferred_quality === mutation.preferred_quality) return unchanged(state);
     return { state: { ...state, preferred_quality: mutation.preferred_quality }, changed: true };
   }
   if ("always_download_as_mkv" in mutation) {
+    if (typeof mutation.always_download_as_mkv !== "boolean") return unchanged(state);
     const muxer = mutation.always_download_as_mkv ? "mkv" : "mp4";
     if (state.preferred_av_muxer === muxer) return unchanged(state);
     return { state: { ...state, preferred_av_muxer: muxer }, changed: true };
   }
   if ("preview_mode" in mutation) {
+    if (!["none", "image", "video"].includes(mutation.preview_mode)) return unchanged(state);
     if (state.preview_mode === mutation.preview_mode) return unchanged(state);
     return { state: { ...state, preview_mode: mutation.preview_mode }, changed: true };
   }
   if ("show_desktop_notifications_private" in mutation) {
+    if (typeof mutation.show_desktop_notifications_private !== "boolean") return unchanged(state);
     if (state.show_desktop_notifications_private === mutation.show_desktop_notifications_private) {
       return unchanged(state);
     }
@@ -341,6 +377,7 @@ export function applySettingsMutation(
     };
   }
   if ("show_transient_history" in mutation) {
+    if (typeof mutation.show_transient_history !== "boolean") return unchanged(state);
     if (state.show_transient_history === mutation.show_transient_history) return unchanged(state);
     return {
       state: { ...state, show_transient_history: mutation.show_transient_history },
@@ -348,34 +385,46 @@ export function applySettingsMutation(
     };
   }
   if ("history_days" in mutation) {
+    if (!Number.isInteger(mutation.history_days) || mutation.history_days < 0) return unchanged(state);
     if (state.history_days === mutation.history_days) return unchanged(state);
     return { state: { ...state, history_days: mutation.history_days }, changed: true };
   }
   if ("ui_theme" in mutation) {
+    if (!["system", "light", "dark"].includes(mutation.ui_theme)) return unchanged(state);
     if (state.ui_theme === mutation.ui_theme) return unchanged(state);
     return { state: { ...state, ui_theme: mutation.ui_theme }, changed: true };
   }
   if ("popup_size" in mutation) {
+    if (!["big", "medium", "small"].includes(mutation.popup_size)) return unchanged(state);
     if (state.popup_size === mutation.popup_size) return unchanged(state);
     return { state: { ...state, popup_size: mutation.popup_size }, changed: true };
   }
   if ("font_size" in mutation) {
+    if (!["verylarge", "large", "default"].includes(mutation.font_size)) return unchanged(state);
     if (state.font_size === mutation.font_size) return unchanged(state);
     return { state: { ...state, font_size: mutation.font_size }, changed: true };
   }
   if ("youtube_throttle" in mutation) {
+    if (typeof mutation.youtube_throttle !== "boolean") return unchanged(state);
     if (state.youtube_throttle === mutation.youtube_throttle) return unchanged(state);
     return { state: { ...state, youtube_throttle: mutation.youtube_throttle }, changed: true };
   }
   if ("use_context_menu" in mutation) {
+    if (typeof mutation.use_context_menu !== "boolean") return unchanged(state);
     if (state.use_context_menu === mutation.use_context_menu) return unchanged(state);
     return { state: { ...state, use_context_menu: mutation.use_context_menu }, changed: true };
   }
   if ("download_directory" in mutation) {
-    if (state.download_directory === mutation.download_directory) return unchanged(state);
-    return { state: { ...state, download_directory: mutation.download_directory }, changed: true };
+    if (typeof mutation.download_directory !== "string") return unchanged(state);
+    const validated = validateDirectory(mutation.download_directory);
+    if (validated.tag === "Err") return unchanged(state);
+    if (state.download_directory === validated.value) return unchanged(state);
+    return { state: { ...state, download_directory: validated.value }, changed: true };
   }
   if ("preferred_discovered_order" in mutation) {
+    if (!["SMART", "OLDEST", "NEWEST"].includes(mutation.preferred_discovered_order)) {
+      return unchanged(state);
+    }
     if (state.preferred_discovered_media_order === mutation.preferred_discovered_order) {
       return unchanged(state);
     }
@@ -385,6 +434,12 @@ export function applySettingsMutation(
     };
   }
   if ("subtitles_language" in mutation) {
+    if (
+      !Array.isArray(mutation.subtitles_language) ||
+      !mutation.subtitles_language.every((value) => typeof value === "string")
+    ) {
+      return unchanged(state);
+    }
     const next = new Set(mutation.subtitles_language);
     if (next.size === 0) return unchanged(state);
     if (setEquals(next, state.subtitle_languages)) return unchanged(state);
@@ -490,6 +545,65 @@ type FieldRestorer = (value: unknown, fallback: unknown) => unknown;
  * cannot see (and consumers that would throw on a wrong one).
  */
 const FIELD_RESTORERS: Partial<Record<keyof PersistentSettings, FieldRestorer>> = {
+  default_action: (value, fallback) => (isDefaultAction(value) ? value : fallback),
+  dockmode: (value, fallback) =>
+    value === "popup" || value === "sidebar" || value === "window" ? value : fallback,
+  preferred_audio_strategy: (value, fallback) =>
+    value === "original" || value === "user_language" ? value : fallback,
+  preferred_av_muxer: (value, fallback) => (value === "mp4" || value === "mkv" ? value : fallback),
+  preview_mode: (value, fallback) =>
+    value === "none" || value === "image" || value === "video" ? value : fallback,
+  ui_theme: (value, fallback) =>
+    value === "system" || value === "light" || value === "dark" ? value : fallback,
+  popup_size: (value, fallback) =>
+    value === "big" || value === "medium" || value === "small" ? value : fallback,
+  font_size: (value, fallback) =>
+    value === "verylarge" || value === "large" || value === "default" ? value : fallback,
+  preferred_discovered_media_order: (value, fallback) =>
+    value === "SMART" || value === "OLDEST" || value === "NEWEST" ? value : fallback,
+  history_days: (value, fallback) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback,
+  experiments: (value, fallback) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback;
+    const restored: Record<string, boolean> = {
+      ...(fallback as Record<string, boolean>),
+    };
+    for (const [key, enabled] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof enabled === "boolean") restored[key] = enabled;
+    }
+    return restored;
+  },
+  downloaded: (value, fallback) => {
+    if (!(value instanceof Map)) return fallback;
+    const records = new Map<string, DownloadedRecord>();
+    for (const [key, record] of value) {
+      if (
+        typeof key === "string" &&
+        record !== null &&
+        typeof record === "object" &&
+        !Array.isArray(record) &&
+        typeof (record as DownloadedRecord).download_timestamp === "number" &&
+        Number.isFinite((record as DownloadedRecord).download_timestamp) &&
+        typeof (record as DownloadedRecord).path === "string"
+      ) {
+        records.set(key, record as DownloadedRecord);
+      }
+    }
+    return records;
+  },
+  custom_strings: (value, fallback) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return fallback;
+    const source = value as { addon?: unknown; web?: unknown };
+    const filter = (raw: unknown): Map<string, string> => {
+      const result = new Map<string, string>();
+      if (!(raw instanceof Map)) return result;
+      for (const [key, text] of raw) {
+        if (typeof key === "string" && typeof text === "string") result.set(key, text);
+      }
+      return result;
+    };
+    return { addon: filter(source.addon), web: filter(source.web) };
+  },
   // Concurrency consumers (`setTotalCapacity`) reject anything below 1; a corrupted stored value
   // must repair to the default instead of failing the boot that applies it.
   max_concurrent_downloads: (value, fallback) =>

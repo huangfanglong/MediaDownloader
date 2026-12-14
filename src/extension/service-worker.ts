@@ -1248,6 +1248,7 @@ export class MediaDownloaderService {
    */
   private applyQueueCapacities(): void {
     const capacity = this.settings.max_concurrent_downloads;
+    if (!Number.isInteger(capacity) || capacity < 1) return;
     const youtube = this.settings.youtube_throttle ? 1 : capacity;
     if (capacity >= this.queue.getStats().capacity) {
       this.queue.setTotalCapacity(capacity);
