@@ -294,6 +294,55 @@ export async function handleMediaStreamRequest(
       return false;
     }
   };
+  /** Stream an ignored-range whole-object response in bounded chunks without buffering it. */
+  const relayWholeBody = async (
+    response: Response,
+    expected: number | undefined,
+  ): Promise<number | undefined> => {
+    const sendBytes = async (bytes: Uint8Array): Promise<boolean> => {
+      for (let inner = 0; inner < bytes.length; inner += MESSAGE_CHUNK_BYTES) {
+        const slice = bytes.subarray(inner, Math.min(inner + MESSAGE_CHUNK_BYTES, bytes.length));
+        const sent = await sendRelay({
+          msg: {
+            name: RELAY_MESSAGES.MediaStreamChunk,
+            data: {
+              request_id: data.request_id,
+              data: bytesToBase64(slice),
+              ...(expected === undefined ? {} : { total: expected }),
+            },
+          },
+          channel: Channel.FromInjectedToService,
+        });
+        if (!sent) return false;
+      }
+      return true;
+    };
+    const reader = response.body?.getReader?.();
+    let received = 0;
+    if (reader === undefined) {
+      const value = new Uint8Array(await response.arrayBuffer());
+      if (expected !== undefined && value.length > expected) {
+        throw new Error(`whole-object response exceeds ${expected} bytes`);
+      }
+      if (!(await sendBytes(value))) return undefined;
+      return value.length;
+    }
+    try {
+      for (;;) {
+        const read = await reader.read();
+        if (read.done) break;
+        if (read.value === undefined) continue;
+        received += read.value.byteLength;
+        if (expected !== undefined && received > expected) {
+          throw new Error(`whole-object response exceeds ${expected} bytes`);
+        }
+        if (!(await sendBytes(read.value))) return undefined;
+      }
+    } finally {
+      await reader.cancel?.().catch(() => undefined);
+    }
+    return received;
+  };
   try {
     let offset = 0;
     let total = 0;
@@ -355,6 +404,16 @@ export async function handleMediaStreamRequest(
         if (offset === 0 && declared !== undefined && contentLength !== declared) {
           throw new Error(`whole-object response is ${contentLength} bytes, the URL advertises ${declared}`);
         }
+      }
+      if (response.status === 200 && offset === 0) {
+        const expected = declared ?? (contentLength !== undefined && contentLength > 0 ? contentLength : undefined);
+        const received = await relayWholeBody(response, expected);
+        if (received === undefined) return;
+        if (contentLength !== undefined && contentLength > 0) rangeTotal = contentLength;
+        offset += received;
+        total += received;
+        if (received === 0) break;
+        break;
       }
       const value = new Uint8Array(await response.arrayBuffer());
       if (value.length === 0) break;

@@ -87,4 +87,45 @@ describe("page relay range integrity", () => {
     expect(sent.some((message) => message.name === RELAY_MESSAGES.MediaStreamError)).toBe(true);
     expect(sent.some((message) => message.name === RELAY_MESSAGES.MediaStreamEnd)).toBe(false);
   });
+
+  it("streams a whole-object first response instead of buffering it", async () => {
+    const chunks = [new Uint8Array(600_000).fill(4), new Uint8Array(100_000).fill(5)];
+    let arrayBufferCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        status: 200,
+        ok: true,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "content-length" ? String(700_000) : null,
+        },
+        get body() {
+          let index = 0;
+          return {
+            getReader: () => ({
+              read: async () => {
+                const value = chunks[index++];
+                return value === undefined ? { done: true } : { done: false, value };
+              },
+              cancel: async () => undefined,
+            }),
+          };
+        },
+        arrayBuffer: async () => {
+          arrayBufferCalls += 1;
+          return new ArrayBuffer(0);
+        },
+      })),
+    );
+    const sent: SentMessage[] = [];
+    await handleMediaStreamRequest(runtimeWith(sent) as never, {
+      request_id: "streamed-whole",
+      url: "https://cdn.test/clip.mp4",
+    });
+    expect(arrayBufferCalls).toBe(0);
+    const chunkMessages = sent.filter((message) => message.name === RELAY_MESSAGES.MediaStreamChunk);
+    expect(chunkMessages.reduce((sum, message) => sum + Buffer.from(String(message.data.data), "base64").byteLength, 0)).toBe(700_000);
+    expect(sent.some((message) => message.name === RELAY_MESSAGES.MediaStreamEnd)).toBe(true);
+  });
 });
