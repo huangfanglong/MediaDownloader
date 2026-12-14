@@ -128,6 +128,8 @@ export interface MediaItem {
   title?: string;
   /** Explicit rendition chosen by the user. */
   preferred_entry?: number;
+  /** Frame that reported the media when it came from a subframe; absent means the tab's top frame. */
+  frame_id?: number;
   discovery_timestamp_ms: number;
   cache: "default" | "reload";
 }
@@ -264,4 +266,3 @@ export interface TransferOutcome {
   browser_download_id?: number;
   path?: string;
 }
-

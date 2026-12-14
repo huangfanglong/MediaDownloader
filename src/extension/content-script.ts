@@ -444,6 +444,8 @@ export function installContentBridge(
   const REPORT_REFRESH_MS = 15_000;
   let seenHref = globalThis.location?.href ?? "";
   let lastFocusedSignature = "";
+  /** Guard against the same relay request being delivered twice to this frame. */
+  const activeRelayRequests = new Set<string>();
   /** The old content script outlives an extension reload; its runtime calls then throw. */
   let invalidated = false;
   // Consumed by the service worker's healing probe after an extension reload. Liveness covers
@@ -612,7 +614,16 @@ export function installContentBridge(
     const envelope = message as Envelope;
     if (envelope?.channel !== Channel.FromServiceToInjected) return;
     if (envelope.msg?.name === RELAY_MESSAGES.MediaStreamRequest) {
-      void handleMediaStreamRequest(runtime, envelope.msg.data as { request_id: string; url: string });
+      const data = envelope.msg.data as { request_id?: unknown; url?: unknown };
+      if (typeof data?.request_id !== "string" || typeof data?.url !== "string") return;
+      const requestId = data.request_id;
+      const url = data.url;
+      if (activeRelayRequests.has(requestId)) return;
+      activeRelayRequests.add(requestId);
+      void handleMediaStreamRequest(runtime, {
+        request_id: requestId,
+        url,
+      }).finally(() => activeRelayRequests.delete(requestId));
       return;
     }
     // Forward service→injected traffic to the page world over the trusted→untrusted channel.

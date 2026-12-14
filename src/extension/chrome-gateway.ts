@@ -73,8 +73,12 @@ const runtimeGateway = (): RuntimeGateway => {
       api.runtime.onMessage.addListener(listener);
       return () => api.runtime.onMessage.removeListener(listener);
     },
-    sendToTab: async (tabId, envelope) => {
-      await api.tabs.sendMessage(tabId, envelope);
+    sendToTab: async (tabId, envelope, options) => {
+      await api.tabs.sendMessage(
+        tabId,
+        envelope,
+        options?.frameId !== undefined ? { frameId: options.frameId } : undefined,
+      );
     },
     getUrl: (path) => api.runtime.getURL(path),
     keepAlive: async () => {

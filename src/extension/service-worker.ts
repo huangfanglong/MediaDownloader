@@ -244,7 +244,10 @@ export class MediaDownloaderService {
   /** Whether the last accepted worker update carried a determinate percentage. */
   private readonly lastProgressWasKnown = new Map<string, boolean>();
   /** Page-relay request id -> download id (review: protected CDNs). */
-  private readonly relayRequests = new Map<string, { downloadId: string }>();
+  private readonly relayRequests = new Map<
+    string,
+    { downloadId: string; tabId?: number; frameId?: number }
+  >();
   /** Downloads the user cancelled; their relay teardown is not a transfer failure. */
   private readonly userCancelled = new Set<string>();
   /** Plans whose save is currently a browser-level download; the Cancel button stops it there. */
@@ -617,10 +620,10 @@ export class MediaDownloaderService {
       this.gateway.runtime.onMessage((envelope, sender, respond) => {
         if (envelope.channel === Channel.FromInjectedToService && isRelayStreamMessage(envelope.msg?.name)) {
           // The producer needs a verdict per message, so this branch answers asynchronously.
-          void this.handleRelayMessage(envelope, respond);
+          void this.handleRelayMessage(envelope, sender, respond);
           return true;
         }
-        void this.handleMessage(envelope, sender.tab?.id);
+        void this.handleMessage(envelope, sender.tab?.id, sender.frameId);
       }),
     );
   }
@@ -629,7 +632,11 @@ export class MediaDownloaderService {
    * Handle one page-relay message and answer it. `accepted` is the producer's only signal that
    * its bytes were consumed, so it is true only after the chunk reached the worker.
    */
-  private async handleRelayMessage(envelope: Envelope, respond: (response: unknown) => void): Promise<void> {
+  private async handleRelayMessage(
+    envelope: Envelope,
+    sender: { tab?: { id?: number }; frameId?: number },
+    respond: (response: unknown) => void,
+  ): Promise<void> {
     let accepted = false;
     try {
       await this.ready;
@@ -642,7 +649,13 @@ export class MediaDownloaderService {
       const requestId = typeof payload?.request_id === "string" ? payload.request_id : undefined;
       if (requestId !== undefined) {
         const entry = this.relayRequests.get(requestId);
-        if (entry !== undefined) {
+        const senderTabId = sender.tab?.id;
+        const senderFrameId = sender.frameId ?? 0;
+        const belongs =
+          entry !== undefined &&
+          (entry.tabId === undefined || entry.tabId === senderTabId) &&
+          (entry.frameId === undefined || entry.frameId === senderFrameId);
+        if (entry !== undefined && belongs) {
           if (envelope.msg.name === RELAY_MESSAGES.MediaStreamChunk) {
             if (typeof payload?.data === "string") {
               const total = typeof payload.total === "number" && Number.isFinite(payload.total) && payload.total > 0
@@ -978,7 +991,7 @@ export class MediaDownloaderService {
   // Messages
   // -------------------------------------------------------------------------
 
-  async handleMessage(envelope: Envelope, senderTabId?: number): Promise<void> {
+  async handleMessage(envelope: Envelope, senderTabId?: number, senderFrameId?: number): Promise<void> {
     await this.ready;
     const name = envelope.msg?.name;
     const data = envelope.msg?.data;
@@ -1069,6 +1082,9 @@ export class MediaDownloaderService {
         const raw = (data as { media?: unknown }).media;
         const media = decodeMaybe(raw) as MediaItem | undefined;
         if (media && senderTabId !== undefined) {
+          if (media.frame_id === undefined && senderFrameId !== undefined && senderFrameId !== 0) {
+            media.frame_id = senderFrameId;
+          }
           const existingHint = this.findByManifestUrl(senderTabId, media);
           const alreadyKnown = this.engine.mediaForTab(senderTabId).has(media.hash) || existingHint !== undefined;
           if (alreadyKnown) {
@@ -1487,7 +1503,7 @@ export class MediaDownloaderService {
         (plan.is_youtube || /http (401|403|416)/u.test(failure));
       if (retryThroughPage) {
         console.info("[media-downloader] relaying transfer through the page context", failure);
-        const relayed = await this.relayDownload(plan, meta.tab_id as number);
+        const relayed = await this.relayDownload(plan, meta.tab_id as number, media.frame_id ?? 0);
         if (isErr(relayed)) {
           // A cancel tears the relay down with an error; it is still the user's abort.
           if (this.userCancelled.has(plan.download_id)) return abortedOutcome();
@@ -1531,12 +1547,20 @@ export class MediaDownloaderService {
    * Ask the content script to fetch the media in the page context and stream it to the worker.
    * Used when the CDN rejects extension-initiated requests (live YouTube 403).
    */
-  private async relayDownload(plan: DownloadPlan, tabId: number): Promise<Result<TransferOutcome, string>> {
+  private async relayDownload(
+    plan: DownloadPlan,
+    tabId: number,
+    frameId: number,
+  ): Promise<Result<TransferOutcome, string>> {
     if (!isPageRelayEligible(plan)) {
       return { tag: "Err", error: "page relay supports only single-source progressive downloads" };
     }
     const requestId = crypto.randomUUID();
-    this.relayRequests.set(requestId, { downloadId: plan.download_id });
+    this.relayRequests.set(requestId, {
+      downloadId: plan.download_id,
+      tabId,
+      frameId,
+    });
     let completion: Promise<TransferOutcome>;
     try {
       completion = (
@@ -1556,13 +1580,17 @@ export class MediaDownloaderService {
       this.worker.abortRelay(plan.download_id);
     }, 30 * 60 * 1000);
     try {
-      await this.gateway.runtime.sendToTab(tabId, {
-        msg: {
-          name: RELAY_MESSAGES.MediaStreamRequest,
-          data: { request_id: requestId, url: plan.url.href },
+      await this.gateway.runtime.sendToTab(
+        tabId,
+        {
+          msg: {
+            name: RELAY_MESSAGES.MediaStreamRequest,
+            data: { request_id: requestId, url: plan.url.href },
+          },
+          channel: Channel.FromServiceToInjected,
         },
-        channel: Channel.FromServiceToInjected,
-      });
+        { frameId },
+      );
       const outcome = await completion;
       return { tag: "Ok", value: outcome };
     } catch (error) {

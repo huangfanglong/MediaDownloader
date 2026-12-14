@@ -416,6 +416,7 @@ export class DiscoveryEngine {
       has_drm: false,
       cache: "default",
       discovery_timestamp_ms: this.deps.now(),
+      ...(event.frameId !== 0 ? { frame_id: event.frameId } : {}),
     };
     this.register(item, event.tabId);
     return item;
@@ -440,6 +441,7 @@ export class DiscoveryEngine {
       has_drm: false,
       cache: "default",
       discovery_timestamp_ms: this.deps.now(),
+      ...(event.frameId !== 0 ? { frame_id: event.frameId } : {}),
     };
     this.register(item, event.tabId);
     return item;
@@ -467,6 +469,7 @@ export class DiscoveryEngine {
       has_drm: false,
       cache: "default",
       discovery_timestamp_ms: this.deps.now(),
+      ...(event.frameId !== 0 ? { frame_id: event.frameId } : {}),
     };
     this.register(item, event.tabId);
     return item;
@@ -569,6 +572,7 @@ export class DiscoveryEngine {
       has_drm: false,
       cache: "default",
       discovery_timestamp_ms: this.deps.now(),
+      ...(event.frameId !== 0 ? { frame_id: event.frameId } : {}),
     };
     this.register(item, event.tabId);
     return item;

@@ -36,7 +36,10 @@ export class FakeChannelHub {
 export interface FakeGateway extends BrowserGateway {
   triggerResponseStarted(details: Record<string, unknown>): Promise<void>;
   triggerSendHeaders(details: Record<string, unknown>): void;
-  deliverToService(envelope: Envelope): Promise<void>;
+  deliverToService(
+    envelope: Envelope,
+    sender?: { tab?: { id?: number }; frameId?: number; url?: string },
+  ): Promise<void>;
   /** Verdict the service returned through `respond` during the last delivery, if any. */
   lastServiceResponse(): unknown;
   downloadRequestsLog: DownloadRequest[];
@@ -269,11 +272,11 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
     triggerTabRemoved: (tabId) => {
       for (const handler of tabRemovedHandlers) handler(tabId);
     },
-    deliverToService: async (envelope) => {
+    deliverToService: async (envelope, sender) => {
       lastServiceResponse = undefined;
       let deferred = false;
       for (const handler of runtimeHandlers) {
-        if (handler(envelope, { tab: { id: 7 } }, (response) => {
+        if (handler(envelope, sender ?? { tab: { id: 7 } }, (response) => {
           lastServiceResponse = response;
         }) === true) {
           deferred = true;

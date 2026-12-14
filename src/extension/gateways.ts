@@ -31,7 +31,7 @@ export interface RuntimeGateway {
     handler: (envelope: Envelope, sender: MessageSender, respond: MessageResponder) => boolean | void,
   ): () => void;
   /** chrome.tabs.sendMessage — service worker → a tab's isolated content script. */
-  sendToTab(tabId: number, envelope: Envelope): Promise<void>;
+  sendToTab(tabId: number, envelope: Envelope, options?: { frameId?: number }): Promise<void>;
   /** chrome.runtime.getURL */
   getUrl(path: string): string;
   /** chrome.runtime.id */

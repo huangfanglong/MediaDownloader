@@ -249,4 +249,48 @@ describe("page relay end to end", () => {
     expect(harness.gateway.notificationLog).toHaveLength(0);
     harness.service.stop();
   });
+
+  it("sends relay requests to the originating frame and rejects other frames' messages", async () => {
+    const harness = createRelayHarness();
+    const tabOptions: Array<{ frameId?: number } | undefined> = [];
+    const originalSend = harness.gateway.runtime.sendToTab;
+    harness.gateway.runtime.sendToTab = async (tabId, envelope, options) => {
+      tabOptions.push(options);
+      await originalSend(tabId, envelope, options);
+    };
+    await harness.service.start();
+    const hinted = itemFromHint({ url: mediaUrl, source: "player-response", kind: "file" }, pageUrl) as MediaItem;
+    await harness.gateway.deliverToService(
+      {
+        msg: { name: MSG.injectedToService.OnMedia, data: { media: encode(hinted) } },
+        channel: Channel.FromInjectedToService,
+      } as Envelope,
+      { tab: { id: 7 }, frameId: 5 },
+    );
+    await harness.gateway.deliverToService({
+      msg: { name: MSG.contentToService.DoDownload, data: { tab_id: 7, media_hash: hinted.hash } },
+      channel: Channel.FromContentToService,
+    } as Envelope);
+    let relayRequest: { request_id: string; url: string } | undefined;
+    for (let attempt = 0; attempt < 100 && relayRequest === undefined; attempt += 1) {
+      await flush();
+      relayRequest = harness.gateway.tabMessages.find(
+        (candidate) => candidate.msg.name === RELAY_MESSAGES.MediaStreamRequest,
+      )?.msg.data as { request_id: string; url: string } | undefined;
+    }
+    expect(relayRequest?.url).toBe(mediaUrl);
+    expect(tabOptions.at(-1)?.frameId).toBe(5);
+    const data = Buffer.from(new Uint8Array(12).fill(1)).toString("base64");
+    await harness.gateway.deliverToService(chunkEnvelope(relayRequest?.request_id as string, data), {
+      tab: { id: 7 },
+      frameId: 4,
+    });
+    expect(harness.gateway.lastServiceResponse()).toEqual({ accepted: false });
+    await harness.gateway.deliverToService(chunkEnvelope(relayRequest?.request_id as string, data), {
+      tab: { id: 7 },
+      frameId: 5,
+    });
+    expect(harness.gateway.lastServiceResponse()).toEqual({ accepted: true });
+    harness.service.stop();
+  });
 });
