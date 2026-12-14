@@ -29,6 +29,7 @@ import { decode, encode } from "../protocol/serde.js";
 import {
   DEFAULT_RULESET,
   defaultBehaviours,
+  RULESET_SCHEMA_VERSION,
   RULESET_REVISION,
   type GytScannerConfig,
   type RemoteNotificationLevel,
@@ -201,6 +202,113 @@ export function createDefaultSettings(): PersistentSettings {
  * {@link createDefaultSettings} so they get their own Map/Set instances.
  */
 export const DEFAULT_SETTINGS: PersistentSettings = createDefaultSettings();
+
+export interface RemoteRulesetUpdate {
+  remote_behaviours: RemoteBehaviours;
+  remote_notifications: Map<string, RemoteNotification>;
+  experiments: Record<string, boolean>;
+  revision: string;
+}
+
+/** Validate a downloaded ruleset and merge its website lists over the embedded defaults. */
+export function parseRemoteRuleset(raw: unknown): RemoteRulesetUpdate | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const source = raw as Record<string, unknown>;
+  if (
+    source.schema_version !== undefined &&
+    source.schema_version !== RULESET_SCHEMA_VERSION
+  ) {
+    return undefined;
+  }
+  const behavioursSource =
+    source.behaviours !== null && typeof source.behaviours === "object"
+      ? (source.behaviours as Record<string, unknown>)
+      : {};
+  const defaults = defaultBehaviours();
+  const websites = new Map<string, Set<string>>();
+  for (const [flag, domains] of defaults.websites) websites.set(flag, new Set(domains));
+  if (Array.isArray(behavioursSource.websites)) {
+    for (const entry of behavioursSource.websites) {
+      if (entry === null || typeof entry !== "object") continue;
+      const record = entry as { behaviour_hash?: unknown; domain_hash_set?: unknown };
+      if (typeof record.behaviour_hash !== "string" || !Array.isArray(record.domain_hash_set)) {
+        continue;
+      }
+      websites.set(
+        record.behaviour_hash,
+        new Set(record.domain_hash_set.filter((value): value is string => typeof value === "string")),
+      );
+    }
+  }
+  const experiments: Record<string, boolean> = { ...DEFAULT_RULESET.experiments };
+  if (source.experiments !== null && typeof source.experiments === "object" && !Array.isArray(source.experiments)) {
+    for (const [key, enabled] of Object.entries(source.experiments as Record<string, unknown>)) {
+      if (typeof enabled === "boolean") experiments[key] = enabled;
+    }
+  }
+  const notifications = new Map<string, RemoteNotification>();
+  if (Array.isArray(source.remote_notifications)) {
+    let index = 0;
+    for (const entry of source.remote_notifications) {
+      if (entry === null || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.title !== "string" || typeof record.description !== "string") continue;
+      if (record.level !== "ERROR" && record.level !== "WARN" && record.level !== "HAPPY") continue;
+      let url: URL | undefined;
+      if (typeof record.link_to === "string") {
+        try {
+          const parsed = new URL(record.link_to);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") url = parsed;
+        } catch {
+          url = undefined;
+        }
+      }
+      notifications.set(`remote_${index}`, {
+        type: "remote",
+        title: record.title,
+        details: record.description,
+        level: record.level,
+        ...(url === undefined ? {} : { url }),
+      });
+      index += 1;
+    }
+  }
+  return {
+    remote_behaviours: {
+      advertize_premium:
+        typeof behavioursSource.advertize_premium === "boolean"
+          ? behavioursSource.advertize_premium
+          : DEFAULT_RULESET.behaviours.advertize_premium,
+      gyt_scanner:
+        behavioursSource.gyt_scanner !== null &&
+        typeof behavioursSource.gyt_scanner === "object"
+          ? (behavioursSource.gyt_scanner as GytScannerConfig)
+          : DEFAULT_RULESET.behaviours.gyt_scanner,
+      websites,
+    },
+    remote_notifications: notifications,
+    experiments,
+    revision:
+      typeof source.rules_revision === "string"
+        ? source.rules_revision
+        : RULESET_REVISION,
+  };
+}
+
+export function applyRemoteRuleset(
+  state: PersistentSettings,
+  update: RemoteRulesetUpdate,
+  now: number,
+): PersistentSettings {
+  return {
+    ...state,
+    remote_behaviours: update.remote_behaviours,
+    remote_notifications: update.remote_notifications,
+    experiments: { ...state.experiments, ...update.experiments },
+    remote_ruleset_revision: update.revision,
+    ruleset_last_refresh_ms: now,
+  };
+}
 
 /** Apply the retention window to stored history. Zero disables persistent history. */
 export function pruneDownloadHistory(state: PersistentSettings, now: number): boolean {

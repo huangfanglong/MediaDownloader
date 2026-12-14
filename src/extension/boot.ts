@@ -10,5 +10,5 @@ import { fetchAdapter as fetchImpl } from "./fetch-adapter.js";
 
 const gateway = createChromeGateway();
 console.info("[media-downloader] booting version", chrome.runtime.getManifest().version);
-const service = new MediaDownloaderService({ gateway, fetchImpl });
+const service = new MediaDownloaderService({ gateway, fetchImpl, refreshRemoteRuleset: true });
 void service.start();

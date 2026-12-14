@@ -66,10 +66,12 @@ import {
   decodeState,
   effectiveDefaultAction,
   encodeState,
+  applyRemoteRuleset,
+  parseRemoteRuleset,
   pruneDownloadHistory,
 } from "../settings/local.js";
 import type { PersistentSettings } from "../settings/local.js";
-import { isFlagEnabled, type Behaviours } from "../settings/flags.js";
+import { isFlagEnabled, rulesetUrl, type Behaviours } from "../settings/flags.js";
 import {
   composeContextMenuItems,
   contextMenuSignature,
@@ -190,6 +192,8 @@ export interface ServiceWorkerOptions {
   platform?: PlatformProfile;
   queue?: DownloadQueue;
   workerClient?: WorkerClient;
+  /** Production enables the daily ruleset refresh; tests keep it opt-in. */
+  refreshRemoteRuleset?: boolean;
   /** Overall transfer deadline in ms; overridable so tests can exercise the expiry path. */
   transferDeadlineMs?: number;
 }
@@ -219,6 +223,7 @@ export class MediaDownloaderService {
   private readonly engine: DiscoveryEngine;
   private readonly queue: DownloadQueue;
   private readonly worker: WorkerClient;
+  private readonly refreshRemoteRuleset: boolean;
   private readonly transferDeadlineMs: number;
   private settings: PersistentSettings = createDefaultSettings();
   private session: SessionState = createSessionState();
@@ -324,6 +329,7 @@ export class MediaDownloaderService {
             .catch(() => undefined);
         },
       });
+    this.refreshRemoteRuleset = options.refreshRemoteRuleset === true;
 
     this.ready = new Promise<void>((resolve) => {
       this.markReady = resolve;
@@ -389,6 +395,11 @@ export class MediaDownloaderService {
     } catch (error) {
       console.error("[media-downloader] service worker publish failed", error);
     }
+    if (this.refreshRemoteRuleset) {
+      await this.refreshRemoteRulesetIfDue().catch((error: unknown) => {
+        console.warn("[media-downloader] remote ruleset refresh failed", error);
+      });
+    }
     try {
       void this.tabHealing.heal();
     } catch (error) {
@@ -401,6 +412,44 @@ export class MediaDownloaderService {
   stop(): void {
     for (const dispose of this.disposers.splice(0)) dispose();
     this.worker.dispose();
+  }
+
+  /** Refresh the remote behaviour ruleset at most once per day; failures are throttled too. */
+  private async refreshRemoteRulesetIfDue(): Promise<void> {
+    const now = this.now();
+    if (
+      this.settings.ruleset_last_refresh_ms > 0 &&
+      now - this.settings.ruleset_last_refresh_ms < 24 * 60 * 60 * 1000
+    ) {
+      return;
+    }
+    try {
+      const fetched = await fetchBytes(
+        this.fetchImpl,
+        rulesetUrl(),
+        { headers: new Headers() },
+        { maxBytes: 2 * 1024 * 1024, redirect: "error" },
+      );
+      if (fetched.tag === "Ok") {
+        try {
+          const parsed = parseRemoteRuleset(
+            JSON.parse(new TextDecoder().decode(fetched.value.bytes)) as unknown,
+          );
+          if (parsed !== undefined) {
+            this.settings = applyRemoteRuleset(this.settings, parsed, now);
+            await this.persistSettings();
+            await this.publish();
+            return;
+          }
+        } catch {
+          // Fall through to record the failed attempt.
+        }
+      }
+    } catch {
+      // Fall through to record the failed attempt.
+    }
+    this.settings = { ...this.settings, ruleset_last_refresh_ms: now };
+    await this.persistSettings();
   }
 
   // -------------------------------------------------------------------------
