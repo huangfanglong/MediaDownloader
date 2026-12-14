@@ -107,4 +107,19 @@ describe("header replay cache maintenance", () => {
     const call = ruleCalls[0] as { addRules: unknown[] };
     expect(call.addRules).toHaveLength(1);
   });
+
+  it("keeps separate captures for the same URL in different tabs", async () => {
+    ruleCalls.length = 0;
+    const replay = new HeaderReplay(fakeNetwork(), () => 0);
+    const url = "https://cdn.example/v/asset?id=abc&itag=18";
+    replay.remember(url, [{ name: "referer", value: "https://tab7.test/" }], { tabId: 7 });
+    replay.remember(url, [{ name: "referer", value: "https://tab8.test/" }], { tabId: 8 });
+    expect(await replay.apply(plan(url), { tabId: 7 })).toHaveLength(1);
+    expect(await replay.apply(plan(url), { tabId: 8 })).toHaveLength(1);
+    const referers = ruleCalls.map((call) => {
+      const rule = (call as { addRules: Array<{ action: { requestHeaders: Array<{ header: string; value: string }> } }> }).addRules[0];
+      return rule?.action.requestHeaders.find((header) => header.header.toLowerCase() === "referer")?.value;
+    });
+    expect(referers).toEqual(["https://tab7.test/", "https://tab8.test/"]);
+  });
 });

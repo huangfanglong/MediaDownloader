@@ -110,8 +110,9 @@ export class HeaderReplay {
       ...(context.frameId !== undefined ? { frameId: context.frameId } : {}),
       ...(context.initiator !== undefined ? { initiator: context.initiator } : {}),
     };
-    this.capturedHeaders.set(normalized.href, entry);
-    if (normalized.assetKey !== undefined) this.capturedHeaders.set(normalized.assetKey, entry);
+    const captureKey = (key: string): string => `${context.tabId ?? "none"}|${key}`;
+    this.capturedHeaders.set(captureKey(normalized.href), entry);
+    if (normalized.assetKey !== undefined) this.capturedHeaders.set(captureKey(normalized.assetKey), entry);
     // The cap is the hard memory bound, so it is enforced per insert; it rarely fires.
     if (this.capturedHeaders.size > HEADER_REPLAY_CAP) this.prune(now);
   }
@@ -123,8 +124,12 @@ export class HeaderReplay {
     this.prune(this.now());
     const normalized = normalizeHeaderReplayUrl(plan.url.href);
     const candidate =
-      this.capturedHeaders.get(normalized.href) ??
-      (normalized.assetKey !== undefined ? this.capturedHeaders.get(normalized.assetKey) : undefined);
+      context.tabId === undefined
+        ? undefined
+        : this.capturedHeaders.get(`${context.tabId}|${normalized.href}`) ??
+          (normalized.assetKey !== undefined
+            ? this.capturedHeaders.get(`${context.tabId}|${normalized.assetKey}`)
+            : undefined);
     const captured =
       candidate !== undefined &&
       candidate.scheme === plan.url.protocol &&
