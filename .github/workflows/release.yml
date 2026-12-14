@@ -105,9 +105,15 @@ jobs:
               exit 1
             fi
           done
+          lock_version="$(jq -r .version package-lock.json)"
+          lock_root_version="$(jq -r '.packages[""].version' package-lock.json)"
+          if [ "$lock_version" != "$VERSION" ] || [ "$lock_root_version" != "$VERSION" ]; then
+            echo "::error file=package-lock.json::Version is $lock_version (root $lock_root_version) but the release commit says $VERSION. Run npm install to refresh the lockfile."
+            exit 1
+          fi
 
-      - name: Build the extension
-        run: npm run build
+      - name: Verify and build the extension
+        run: npm run verify
 
       - name: Package the loadable extension
         env:

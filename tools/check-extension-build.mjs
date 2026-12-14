@@ -118,6 +118,11 @@ const workerScripts = ["worker-entry.js", "factory/factory.html", "factory/facto
 const ffmpegFiles = [
   "vendor/ffmpeg/worker.js",
   "vendor/ffmpeg/index.js",
+  "vendor/ffmpeg/classes.js",
+  "vendor/ffmpeg/const.js",
+  "vendor/ffmpeg/errors.js",
+  "vendor/ffmpeg/types.js",
+  "vendor/ffmpeg/utils.js",
   "vendor/core/ffmpeg-core.js",
   "vendor/core/ffmpeg-core.wasm",
 ];

@@ -92,6 +92,16 @@ try {
   for (const file of ffmpegCoreFiles) {
     await cp(path.join(ffmpegCoreDir, file), path.join(OUT, "vendor", "core", file));
   }
+  const vendoredFiles = [
+    ...ffmpegWrapperFiles.map((file) => `ffmpeg/${file}`),
+    ...ffmpegCoreFiles.map((file) => `core/${file}`),
+  ].sort();
+  const verifiedFiles = Object.keys(expectedHashes).sort();
+  if (JSON.stringify(vendoredFiles) !== JSON.stringify(verifiedFiles)) {
+    throw new Error(
+      `ffmpeg vendor manifest does not match the copied files (copied ${vendoredFiles.join(",")}, verified ${verifiedFiles.join(",")})`,
+    );
+  }
   // Supply-chain guard: the vendored WASM runs under 'wasm-unsafe-eval'. Refuse to ship any
   // file whose SHA-256 differs from the reviewed manifest (update via a reviewed change).
   for (const [relative, expected] of Object.entries(expectedHashes)) {
