@@ -80,3 +80,14 @@ describe("MPD character reference decoding", () => {
     expect(manifest.video[0]?.url.href).toBe("https://cdn.test/root/sub/?a=1&b=2");
   });
 });
+
+describe("MPD parser safety", () => {
+  it("returns a typed error instead of overflowing on deeply nested XML", () => {
+    const nested = "<MPD>" + "<a>".repeat(20_000) + "</a>".repeat(20_000) + "</MPD>";
+    let result: ReturnType<typeof parseMpd> | undefined;
+    expect(() => {
+      result = parseMpd(nested, MPD_URL);
+    }).not.toThrow();
+    expect(result?.tag).toBe("Err");
+  });
+});

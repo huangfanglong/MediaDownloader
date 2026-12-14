@@ -321,13 +321,17 @@ function firstBaseUrl(node: XmlNode, parentBase: URL): URL {
 }
 
 function anyDrmProtection(node: XmlNode): boolean {
-  for (const child of node.children) {
+  const stack: XmlNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop() as XmlNode;
+    for (const child of current.children) {
     if (child.name === "ContentProtection") {
       const schemeUri = child.attributes.schemeIdUri ?? "";
       const scheme = protectionSchemeName(schemeUri);
       if (scheme !== undefined && DRM_PROTECTION_SCHEMES.has(scheme)) return true;
     }
-    if (anyDrmProtection(child)) return true;
+      stack.push(child);
+    }
   }
   return false;
 }
@@ -377,8 +381,8 @@ export const MAX_MPD_BYTES = 8 * 1024 * 1024;
 export const MAX_DASH_ENTRIES = 5_000;
 
 export function parseMpd(xml: string, baseUrl: URL): Result<MpdManifest, DashParseError> {
-  if (xml.length > MAX_MPD_BYTES) return fail("invalid_xml", "manifest exceeds size limit");
   if (typeof xml !== "string" || xml.trim() === "") return fail("invalid_xml", "empty document");
+  if (xml.length > MAX_MPD_BYTES) return fail("invalid_xml", "manifest exceeds size limit");
   const root = parseXml(xml);
   if (root === undefined) return fail("invalid_xml", "document root is not an MPD element");
 
