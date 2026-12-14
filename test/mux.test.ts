@@ -359,6 +359,10 @@ describe("worker direct two-source muxing", () => {
     const plan = {
       download_id: "download_relay_progress",
       extension: "mp4",
+      strategy: "http_audio_video_one_source",
+      url: new URL("https://cdn.test/video.mp4"),
+      url_audio: undefined,
+      output_format: undefined,
     };
     await internal.onRelayStart({ download_args: encode(plan) });
     await internal.onRelayChunk({
@@ -812,6 +816,130 @@ describe("HLS TS output formats", () => {
 
     expect(result.tag).toBe("Err");
     if (result.tag === "Err") expect(result.error).toMatch(/MP4 conversion requires FFmpeg/i);
+  });
+});
+
+describe("HLS fMP4 output formats and audio-only extraction", () => {
+  const fmp4Manifest = [
+    "#EXTM3U",
+    '#EXT-X-MAP:URI="init.mp4"',
+    "#EXTINF:2,",
+    "0.m4s",
+    "#EXTINF:2,",
+    "1.m4s",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  async function runFmp4Plan(overrides: Partial<DownloadPlan>) {
+    const payloads = new Map<string, string | Uint8Array>([
+      ["https://cdn.test/media.m3u8", fmp4Manifest],
+      ["https://cdn.test/init.mp4", new Uint8Array(600).fill(1)],
+      ["https://cdn.test/0.m4s", new Uint8Array(600).fill(2)],
+      ["https://cdn.test/1.m4s", new Uint8Array(600).fill(3)],
+    ]);
+    const { root, files } = createFakeOpfs();
+    const ffmpeg = fakeFfmpeg();
+    const worker = new DownloadWorker({
+      channel: {
+        postMessage: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        close: () => undefined,
+      } as unknown as BroadcastChannelLike,
+      fetchImpl: createFetch(payloads),
+      openRoot: async () => root,
+      ffmpeg: ffmpeg.runner,
+    });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:final");
+    const plan: DownloadPlan = {
+      download_id: "download_fmp4_format",
+      headers: new Headers(),
+      good_basename: "clip",
+      subdir: "",
+      save_as: false,
+      will_use_jsfetch: false,
+      strategy: "m3u8_audio_video_one_source",
+      url: new URL("https://cdn.test/media.m3u8"),
+      carry_get_params: false,
+      extension: "mp4",
+      muxer: "mp4",
+      is_youtube: false,
+      throttle: false,
+      cache: "default",
+      ...overrides,
+    };
+    const result = await worker.runPlan(plan);
+    return { result, files, ffmpeg };
+  }
+
+  it("converts fMP4 to MP3 instead of renaming the MP4 bytes", async () => {
+    const { result, files, ffmpeg } = await runFmp4Plan({
+      extension: "mp3",
+      muxer: "mp3",
+      output_format: "mp3",
+    });
+    expect(result.tag).toBe("Ok");
+    if (result.tag === "Ok") expect(result.value.output_extension).toBe("mp3");
+    expect(ffmpeg.jobs).toHaveLength(1);
+    expect(ffmpeg.jobs[0]?.args).toContain("libmp3lame");
+    expect(files.has("download_fmp4_format.mp3")).toBe(true);
+  });
+
+  it("converts fMP4 to MKV instead of saving MP4 bytes with an mkv name", async () => {
+    const { result, ffmpeg } = await runFmp4Plan({
+      extension: "mkv",
+      muxer: "mkv",
+      output_format: "mkv",
+    });
+    expect(result.tag).toBe("Ok");
+    if (result.tag === "Ok") expect(result.value.output_extension).toBe("mkv");
+    expect(ffmpeg.jobs).toHaveLength(1);
+    expect(ffmpeg.jobs[0]?.outputName).toBe("output.mkv");
+  });
+
+  it("honours the preferred MKV muxer even without output_format", async () => {
+    const { result, ffmpeg } = await runFmp4Plan({ extension: "mkv", muxer: "mkv" });
+    expect(result.tag).toBe("Ok");
+    if (result.tag === "Ok") expect(result.value.output_extension).toBe("mkv");
+    expect(ffmpeg.jobs).toHaveLength(1);
+  });
+
+  it("extracts MP3 for an audio-only progressive plan with no output_format", async () => {
+    const { root, files } = createFakeOpfs();
+    const ffmpeg = fakeFfmpeg();
+    const worker = new DownloadWorker({
+      channel: {
+        postMessage: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        close: () => undefined,
+      } as unknown as BroadcastChannelLike,
+      fetchImpl: createFetch(new Map([["https://cdn.test/clip.mp4", new Uint8Array(4096).fill(4)]])),
+      openRoot: async () => root,
+      ffmpeg: ffmpeg.runner,
+    });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:final");
+    const result = await worker.runPlan({
+      download_id: "download_audio_only",
+      headers: new Headers(),
+      good_basename: "audio",
+      subdir: "",
+      save_as: false,
+      will_use_jsfetch: true,
+      strategy: "http_strip_audio_jsfetch",
+      url: new URL("https://cdn.test/clip.mp4"),
+      carry_get_params: false,
+      extension: "mp3",
+      muxer: "mp3",
+      source_demuxer: "mp4",
+      is_youtube: false,
+      throttle: false,
+      cache: "default",
+    });
+    expect(result.tag).toBe("Ok");
+    if (result.tag === "Ok") expect(result.value.output_extension).toBe("mp3");
+    expect(ffmpeg.jobs[0]?.args).toContain("libmp3lame");
+    expect(files.has("download_audio_only.mp3")).toBe(true);
   });
 });
 

@@ -757,6 +757,8 @@ export class DownloadWorker {
     let duration: number | undefined = typeof plan.duration === "number" ? plan.duration : undefined;
     /** Staged source kept for the conversion step below instead of being saved as-is. */
     let conversionInput: ConversionInput | undefined;
+    /** Requested output container, derived from output_format or the plan's target muxer. */
+    let desiredFormat: string | undefined;
 
     if (plan.url_audio) {
       const fetchedSources = [0, 0];
@@ -1021,7 +1023,9 @@ export class DownloadWorker {
           );
           if (merged.tag === "Err") return merged;
           console.info("[media-downloader] ffmpeg merged HLS tracks", merged.value.totalBytes, "bytes", container);
-          if (plan.output_format !== undefined && plan.output_format !== container) {
+          const targetFormat = plan.output_format ?? (plan.muxer === "mp3" ? "mp3" : container);
+          if (targetFormat !== container) {
+            desiredFormat = targetFormat;
             conversionInput = {
               name: merged.value.filename,
               file: merged.value.file,
@@ -1048,7 +1052,14 @@ export class DownloadWorker {
       duration = assembled.value.duration ?? duration;
       extension = assembled.value.extension;
       const staged = assembled.value.staged;
-      const requestedFormat = plan.output_format;
+      const requestedFormat =
+        plan.output_format ??
+        (plan.muxer === "mp3"
+          ? "mp3"
+          : extension === "m2ts"
+            ? plan.muxer === "mkv" ? "mkv" : undefined
+            : plan.muxer || extension);
+      desiredFormat = requestedFormat;
       const shouldRemux = extension === "m2ts" && requestedFormat === "mp4";
       const needsConversion = requestedFormat !== undefined && extension !== requestedFormat;
       if (shouldRemux && this.deps.ffmpeg === undefined) {
@@ -1113,15 +1124,18 @@ export class DownloadWorker {
         if (finished !== undefined) await this.cleanupStagedTransfer(root, finished);
         bytes = assembled.value.bytes;
       }
-    } else if (plan.output_format === undefined || plan.output_format === extension) {
-      return this.streamDirect(root, plan, headers, extension, signal);
     } else {
+      const targetFormat = plan.output_format ?? plan.muxer ?? plan.extension;
+      desiredFormat = targetFormat;
+      if (targetFormat === extension) {
+        return this.streamDirect(root, plan, headers, extension, signal);
+      }
       // Conversion requested: stage the source, then hand FFmpeg the mounted File so the whole
       // download never has to sit in memory as a byte array.
       const staged = await this.stageDirectTransfer(root, plan, headers, extension, signal);
       if (staged.tag === "Err") return staged;
       extension = staged.value.extension;
-      if (plan.output_format === extension) {
+      if (targetFormat === extension) {
         this.emitProgress(plan.download_id, { status: "finalizing", fetched_bytes_count: staged.value.totalBytes });
         return ok({
           download_id: plan.download_id,
@@ -1146,7 +1160,7 @@ export class DownloadWorker {
       };
     }
 
-    const requestedFormat = plan.output_format;
+    const requestedFormat = desiredFormat ?? plan.output_format;
     if (requestedFormat !== undefined && extension !== requestedFormat) {
       const ffmpeg = this.deps.ffmpeg;
       if (ffmpeg === undefined) {
@@ -1185,6 +1199,7 @@ export class DownloadWorker {
           if (requestedFormat === "webm" && !sourceIsWebm) {
             return err("WebM output needs a WEBM source; choose a WEBM quality or keep Auto");
           }
+          const targetContainer = requestedFormat as "mp4" | "mkv" | "webm";
           const transcode =
             requestedFormat === "webm"
               ? false
@@ -1198,7 +1213,7 @@ export class DownloadWorker {
             const converted = await this.runFfmpegStaged(
               {
                 inputs,
-                args: convertArgs(inputName, outputName, requestedFormat, transcode),
+                args: convertArgs(inputName, outputName, targetContainer, transcode),
                 outputName,
               },
               root,
@@ -1212,7 +1227,7 @@ export class DownloadWorker {
           }
           const converted = await this.runFfmpeg({
             inputs,
-            args: convertArgs(inputName, outputName, requestedFormat, transcode),
+            args: convertArgs(inputName, outputName, targetContainer, transcode),
             outputName,
           });
           if (converted.tag === "Err") return converted;
@@ -1361,7 +1376,8 @@ export class DownloadWorker {
 
     // fMP4 HLS keeps the planned container. Raw MPEG-TS uses m2ts because .ts is also a
     // TypeScript/Qt source extension and browsers may treat it as text.
-    const extension = initSegment ? plan.extension || "mp4" : "m2ts";
+    // The assembled source container is independent of the requested output format.
+    const extension = initSegment ? "mp4" : "m2ts";
     const staged = stream === undefined
       ? undefined
       : await createStagedFile(stream.root, `${stream.downloadId}${stream.suffix ?? ""}.${extension}`);

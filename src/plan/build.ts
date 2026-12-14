@@ -187,6 +187,7 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
         url: video,
         extension: "mp3",
         muxer: "mp3",
+        source_demuxer: entry.demuxer,
       });
     }
     const sourceDemuxer = entry.demuxer;
@@ -279,6 +280,7 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
         muxer: "mp3",
         url: av.audio,
         extension: "mp3",
+        source_demuxer: selected.entry.demuxer,
         ...durationField,
         ...audioLanguageField,
         ...contentLengthField,
@@ -293,6 +295,7 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
         muxer: "mp3",
         url: av.audio === false ? av.video : av.audio,
         extension: "mp3",
+        source_demuxer: selected.entry.demuxer,
         ...durationField,
         ...audioLanguageField,
         ...(audioOnlySize === undefined ? {} : { content_length: audioOnlySize }),
@@ -308,6 +311,7 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
         url: av.video,
         url_audio: av.audio,
         extension: container,
+        source_demuxer: selected.entry.demuxer,
         ...durationField,
         ...audioLanguageField,
         ...contentLengthField,
@@ -322,6 +326,7 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
       muxer: container,
       url: av.video,
       extension: container,
+      source_demuxer: selected.entry.demuxer,
       ...durationField,
       ...audioLanguageField,
       ...contentLengthField,
