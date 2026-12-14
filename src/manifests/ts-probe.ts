@@ -11,10 +11,15 @@ export interface TsVideoSize {
 
 class BitReader {
   private bit = 0;
+  private overrun = false;
 
   constructor(private readonly data: Uint8Array) {}
 
   read(count: number): number {
+    if (count < 0 || this.bit + count > this.data.length * 8) {
+      this.overrun = true;
+      return 0;
+    }
     let value = 0;
     for (let index = 0; index < count; index += 1) {
       const byte = this.data[this.bit >> 3] ?? 0;
@@ -29,8 +34,15 @@ class BitReader {
   }
 
   ue(): number {
+    if (this.overrun) return 0;
     let leadingZeroBits = 0;
-    while (this.bit < this.data.length * 8 && this.read(1) === 0) leadingZeroBits += 1;
+    while (this.bit < this.data.length * 8 && this.read(1) === 0) {
+      leadingZeroBits += 1;
+      if (leadingZeroBits > 24) {
+        this.overrun = true;
+        return 0;
+      }
+    }
     if (leadingZeroBits === 0) return 0;
     return (1 << leadingZeroBits) - 1 + this.read(leadingZeroBits);
   }
@@ -38,6 +50,10 @@ class BitReader {
   se(): number {
     const value = this.ue();
     return value % 2 === 0 ? -(value / 2) : (value + 1) / 2;
+  }
+
+  get truncated(): boolean {
+    return this.overrun;
   }
 }
 
@@ -101,6 +117,7 @@ export function parseH264SpsDimensions(nal: Uint8Array): TsVideoSize | undefined
       bits.se(); // offset_for_non_ref_pic
       bits.se(); // offset_for_top_to_bottom_field
       const cycleLength = bits.ue();
+      if (bits.truncated || cycleLength > 255) return undefined;
       for (let index = 0; index < cycleLength; index += 1) bits.se();
     }
     bits.ue(); // max_num_ref_frames
@@ -131,6 +148,7 @@ export function parseH264SpsDimensions(nal: Uint8Array): TsVideoSize | undefined
     const height =
       (frameMbsOnly ? 1 : 2) * (picHeightInMapUnitsMinus1 + 1) * 16 -
       cropUnitY * (cropTop + cropBottom);
+    if (bits.truncated) return undefined;
     if (width > 0 && height > 0 && width <= 16_384 && height <= 16_384) return { width, height };
     return undefined;
   } catch {
