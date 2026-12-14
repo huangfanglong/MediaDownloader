@@ -55,6 +55,7 @@ import { muxFragmentedMp4ToSink } from "../transfer/mux-fmp4.js";
 import { normalizeMediaOutputExtension } from "../transfer/sniff.js";
 import { DEFAULT_SEGMENT_CONCURRENCY, sleepWithAbort, withSegmentRetry, withManifestRetry } from "../transfer/retry.js";
 import { isSafeManifestChildUrl, isSafeSegmentUrl } from "../transfer/url-safety.js";
+import { isPageRelayEligible } from "../transfer/relay-policy.js";
 import {
   createStagedFile,
   openOpfsRoot,
@@ -262,6 +263,17 @@ export class DownloadWorker {
       plan = decode(payload.download_args) as DownloadPlan;
     } catch (error) {
       this.post(MSG.worker.DownloadError, { download_id: "unknown", error: String(error) }, Channel.FromWorkerToService);
+      return;
+    }
+    if (!isPageRelayEligible(plan)) {
+      this.post(
+        MSG.worker.DownloadError,
+        {
+          download_id: plan.download_id,
+          error: "page relay supports only single-source progressive downloads",
+        },
+        Channel.FromWorkerToService,
+      );
       return;
     }
     const root = await this.deps.openRoot();
@@ -1678,4 +1690,3 @@ export function bootDownloadWorker(
 }
 
 export { removeStagedFile, httpFailureReason, otherFailureReason };
-

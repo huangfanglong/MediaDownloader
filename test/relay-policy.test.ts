@@ -1,0 +1,75 @@
+import { describe, expect, it } from "vitest";
+import type { DownloadPlan } from "../src/core/types.js";
+import { isPageRelayEligible } from "../src/transfer/relay-policy.js";
+import { DownloadWorker } from "../src/extension/download-worker.js";
+import { Channel } from "../src/protocol/channels.js";
+import type { BroadcastChannelLike } from "../src/extension/gateways.js";
+import { RELAY_MESSAGES } from "../src/protocol/rebuild-messages.js";
+import { encode } from "../src/protocol/serde.js";
+import { createFakeOpfs } from "./helpers/transfer-fakes.js";
+
+const basePlan: DownloadPlan = {
+  download_id: "download_relay_policy",
+  headers: new Headers(),
+  good_basename: "relay",
+  subdir: "",
+  save_as: false,
+  will_use_jsfetch: false,
+  strategy: "http_audio_video_one_source",
+  url: new URL("https://cdn.test/video.mp4"),
+  carry_get_params: false,
+  extension: "mp4",
+  muxer: "mp4",
+  is_youtube: false,
+  throttle: false,
+  cache: "default",
+};
+
+describe("page relay eligibility", () => {
+  it("accepts a single-source progressive plan with no conversion", () => {
+    expect(isPageRelayEligible(basePlan)).toBe(true);
+  });
+
+  it("rejects HLS/MPD, two-source, audio-only, and conversion plans", () => {
+    expect(isPageRelayEligible({ ...basePlan, strategy: "m3u8_audio_video_one_source" })).toBe(false);
+    expect(isPageRelayEligible({ ...basePlan, strategy: "mpd_audio_video_one_source" })).toBe(false);
+    expect(isPageRelayEligible({ ...basePlan, strategy: "http_audio_video_two_sources_jsfetch" })).toBe(false);
+    expect(isPageRelayEligible({ ...basePlan, url_audio: new URL("https://cdn.test/audio.m4a") })).toBe(false);
+    expect(isPageRelayEligible({ ...basePlan, extension: "mp3" })).toBe(false);
+    expect(isPageRelayEligible({ ...basePlan, output_format: "mkv" })).toBe(false);
+  });
+});
+
+describe("worker relay plan gate", () => {
+  it("rejects an HLS relay start instead of staging the playlist as media", async () => {
+    const posted: Array<{ msg: { name: string; data: unknown } }> = [];
+    const listeners: Array<(event: { data: unknown }) => void> = [];
+    const channel: BroadcastChannelLike = {
+      postMessage: (message) => posted.push(message as never),
+      addEventListener: (_type, listener) => listeners.push(listener as never),
+      removeEventListener: () => undefined,
+      close: () => undefined,
+    };
+    const opfs = createFakeOpfs();
+    const worker = new DownloadWorker({
+      channel,
+      fetchImpl: (async () => ({ status: 500, ok: false, body: null })) as never,
+      openRoot: async () => opfs.root,
+    });
+    worker.start();
+    const plan = { ...basePlan, strategy: "m3u8_audio_video_one_source" } as DownloadPlan;
+    for (const listener of listeners) {
+      listener({
+        data: {
+          msg: { name: RELAY_MESSAGES.WorkerRelayStart, data: { download_args: encode(plan) } },
+          channel: Channel.FromServiceToWorker,
+        },
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const error = posted.find((message) => message.msg.name === "download_error");
+    expect(error?.msg.data).toMatchObject({ download_id: plan.download_id });
+    expect(String((error?.msg.data as { error?: string }).error)).toContain("single-source progressive");
+    expect(opfs.files.size).toBe(0);
+  });
+});

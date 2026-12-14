@@ -45,6 +45,7 @@ import { buildPreviewPlan } from "../plan/strategies.js";
 import { fetchBytes, headersForPlan, isCredentialHeader, type FetchLike } from "../transfer/fetch.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
 import { isMediaOutputExtension } from "../transfer/media-extensions.js";
+import { isPageRelayEligible } from "../transfer/relay-policy.js";
 import { declaredSize, isRangeBoundCdn } from "../transfer/ranged.js";
 import { checkRangeResponse } from "../transfer/range-integrity.js";
 import {
@@ -1482,6 +1483,7 @@ export class MediaDownloaderService {
       const retryThroughPage =
         !timedOut &&
         meta.tab_id !== undefined &&
+        isPageRelayEligible(plan) &&
         (plan.is_youtube || /http (401|403|416)/u.test(failure));
       if (retryThroughPage) {
         console.info("[media-downloader] relaying transfer through the page context", failure);
@@ -1530,6 +1532,9 @@ export class MediaDownloaderService {
    * Used when the CDN rejects extension-initiated requests (live YouTube 403).
    */
   private async relayDownload(plan: DownloadPlan, tabId: number): Promise<Result<TransferOutcome, string>> {
+    if (!isPageRelayEligible(plan)) {
+      return { tag: "Err", error: "page relay supports only single-source progressive downloads" };
+    }
     const requestId = crypto.randomUUID();
     this.relayRequests.set(requestId, { downloadId: plan.download_id });
     const completion = this.worker.streamDownload(
