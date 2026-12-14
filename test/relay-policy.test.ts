@@ -109,4 +109,37 @@ describe("worker relay plan gate", () => {
     });
     expect(posted.some((message) => message.msg.name === "download_result")).toBe(false);
   });
+
+  it("reports a relay start failure instead of leaving the transfer hanging", async () => {
+    const posted: Array<{ msg: { name: string; data: unknown } }> = [];
+    const listeners: Array<(event: { data: unknown }) => void> = [];
+    const channel: BroadcastChannelLike = {
+      postMessage: (message) => posted.push(message as never),
+      addEventListener: (_type, listener) => listeners.push(listener as never),
+      removeEventListener: () => undefined,
+      close: () => undefined,
+    };
+    const worker = new DownloadWorker({
+      channel,
+      fetchImpl: (async () => ({ status: 500, ok: false, body: null })) as never,
+      openRoot: async () => {
+        throw new Error("opfs unavailable");
+      },
+    });
+    worker.start();
+    for (const listener of listeners) {
+      listener({
+        data: {
+          msg: { name: RELAY_MESSAGES.WorkerRelayStart, data: { download_args: encode(basePlan) } },
+          channel: Channel.FromServiceToWorker,
+        },
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const error = posted.find((message) => message.msg.name === "download_error");
+    expect(error?.msg.data).toMatchObject({
+      download_id: basePlan.download_id,
+      error: "Error: opfs unavailable",
+    });
+  });
 });

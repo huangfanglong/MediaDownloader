@@ -276,15 +276,23 @@ export class DownloadWorker {
       );
       return;
     }
-    const root = await this.deps.openRoot();
-    if (!root) {
-      this.post(MSG.worker.DownloadError, { download_id: plan.download_id, error: "staging unavailable" }, Channel.FromWorkerToService);
-      return;
+    try {
+      const root = await this.deps.openRoot();
+      if (!root) {
+        this.post(MSG.worker.DownloadError, { download_id: plan.download_id, error: "staging unavailable" }, Channel.FromWorkerToService);
+        return;
+      }
+      const extension = plan.extension || "mp4";
+      const staged = await createStagedFile(root, `${plan.download_id}.${extension}`);
+      this.relay.set(plan.download_id, { staged, plan, bytes: 0 });
+      this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: 0 });
+    } catch (error) {
+      this.post(
+        MSG.worker.DownloadError,
+        { download_id: plan.download_id, error: String(error) },
+        Channel.FromWorkerToService,
+      );
     }
-    const extension = plan.extension || "mp4";
-    const staged = await createStagedFile(root, `${plan.download_id}.${extension}`);
-    this.relay.set(plan.download_id, { staged, plan, bytes: 0 });
-    this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: 0 });
   }
 
   private async onRelayChunk(raw: unknown): Promise<void> {
@@ -293,17 +301,27 @@ export class DownloadWorker {
     const entry = this.relay.get(payload.download_id);
     if (!entry) return;
     const chunk = payload.data instanceof Uint8Array ? payload.data : new Uint8Array(payload.data as ArrayBufferLike);
-    await entry.staged.append(chunk);
-    entry.bytes += chunk.byteLength;
-    if (typeof payload.total_bytes === "number" && Number.isFinite(payload.total_bytes) && payload.total_bytes > 0) {
-      entry.totalBytes = payload.total_bytes;
+    try {
+      await entry.staged.append(chunk);
+      entry.bytes += chunk.byteLength;
+      if (typeof payload.total_bytes === "number" && Number.isFinite(payload.total_bytes) && payload.total_bytes > 0) {
+        entry.totalBytes = payload.total_bytes;
+      }
+      const percent = percentFromBytes(entry.bytes, entry.totalBytes, IN_PROGRESS_PERCENT_MAX);
+      this.emitProgress(payload.download_id, {
+        status: "downloading",
+        fetched_bytes_count: entry.bytes,
+        ...(percent === undefined ? {} : { percent: { is_known: true, value: percent } }),
+      });
+    } catch (error) {
+      this.relay.delete(payload.download_id);
+      await entry.staged.abort().catch(() => undefined);
+      this.post(
+        MSG.worker.DownloadError,
+        { download_id: payload.download_id, error: String(error) },
+        Channel.FromWorkerToService,
+      );
     }
-    const percent = percentFromBytes(entry.bytes, entry.totalBytes, IN_PROGRESS_PERCENT_MAX);
-    this.emitProgress(payload.download_id, {
-      status: "downloading",
-      fetched_bytes_count: entry.bytes,
-      ...(percent === undefined ? {} : { percent: { is_known: true, value: percent } }),
-    });
   }
 
   private async onRelayEnd(raw: unknown): Promise<void> {
@@ -353,6 +371,7 @@ export class DownloadWorker {
         Channel.FromWorkerToService,
       );
     } catch (error) {
+      await entry.staged.abort().catch(() => undefined);
       this.post(
         MSG.worker.DownloadError,
         { download_id: payload.download_id, error: String(error) },
