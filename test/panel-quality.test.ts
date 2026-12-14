@@ -126,4 +126,13 @@ describe("quality probe retry policy", () => {
     expect(tracker.shouldProbe(snapshot(8, "https://site.test/b"), 2 + 3 * QUALITY_PROBE_INTERVAL_MS)).toBe(false);
     expect(tracker.shouldProbe(snapshot(8, "https://site.test/c"), 3 + 3 * QUALITY_PROBE_INTERVAL_MS)).toBe(true);
   });
+
+  it("rejects a probe result that belongs to the previous page", () => {
+    const tracker = new QualityProbeTracker();
+    expect(tracker.shouldProbe(snapshot(7, "https://site.test/a"), 0)).toBe(true);
+    expect(tracker.shouldProbe(snapshot(7, "https://site.test/b"), 1)).toBe(true);
+    expect(tracker.resolve(7, { width: 640, height: 360 }, "https://site.test/a")).toBe(false);
+    expect(tracker.measuredQuality).toBeUndefined();
+    expect(tracker.resolve(7, { width: 1920, height: 1080 }, "https://site.test/b")).toBe(true);
+  });
 });

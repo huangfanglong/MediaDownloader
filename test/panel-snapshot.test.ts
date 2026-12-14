@@ -125,6 +125,29 @@ describe("incoming panel snapshot validation", () => {
     expect(decoded?.notifications).toHaveLength(50);
   });
 
+  it("keeps the newest notifications and disables DRM rows with a clear reason", () => {
+    const built = buildPanelSnapshot({
+      media: [media({ has_drm: true })],
+      downloading: new Map([["d1", { status: "downloading", bitrate: 0, media: { hash: "media_hash_1" } }]]),
+      notifications: new Map([["n1", { type: "download_error", has_drm: true }]]),
+    });
+    expect(built.media[0]?.download_disabled_reason).toBe("Protected media cannot be downloaded");
+    expect(built.downloading[0]?.media_hash).toBe("media_hash_1");
+    expect(built.notifications[0]?.type).toBe("download_with_drm_failed");
+    const decoded = decodePanelSnapshot(
+      encode({
+        media: [],
+        downloading: [],
+        notifications: Array.from({ length: 60 }, (_, index) => ({
+          type: "download_error",
+          message: `notice-${index}`,
+        })),
+      }),
+    );
+    expect(decoded?.notifications).toHaveLength(50);
+    expect(decoded?.notifications.at(-1)?.message).toBe("notice-59");
+  });
+
   it("drops optional fields of the wrong type instead of passing them to the DOM", () => {
     const decoded = decodePanelSnapshot(
       encode({

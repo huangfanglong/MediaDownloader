@@ -118,8 +118,9 @@ export class QualityProbeTracker {
   }
 
   /** Record a probe outcome; true when a measurement was accepted and the rows should re-render. */
-  resolve(tabId: number, quality: PageQuality | undefined): boolean {
+  resolve(tabId: number, quality: PageQuality | undefined, pageUrl?: string): boolean {
     if (tabId !== this.tabId || quality === undefined) return false;
+    if (pageUrl !== undefined && pageUrl !== this.pageUrl) return false;
     this.measured = quality;
     return true;
   }

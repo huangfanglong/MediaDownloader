@@ -75,6 +75,8 @@ const cancelButton = document.getElementById("cancel-button") as HTMLButtonEleme
 const SELECTIONS = new MediaSelections();
 let lastRowSignature: string | undefined;
 let pendingSnapshot: PanelSnapshot | undefined;
+/** Latest signed preview URL per media hash, updated on every snapshot. */
+const latestPreviews = new Map<string, string>();
 
 /**
  * Fresh for every panel page load. The service answers a poll from an unknown nonce even when the
@@ -272,14 +274,17 @@ function mountHoverPreview(
 }
 
 function attachHoverPreview(mediaWrap: HTMLElement, row: PanelSnapshot["media"][number]): void {
-  const hoverPreview = row.preview;
-  if (hoverPreview === undefined || hoverPreview.length === 0) return;
+  const previewUrl = (): string | undefined => {
+    if (latestPreviews.has(row.hash)) return latestPreviews.get(row.hash) || undefined;
+    return row.preview;
+  };
+  if (previewUrl() === undefined) return;
   let proxyStarted = false;
   let hovered = false;
-  const attachProxy = async (): Promise<void> => {
+  const attachProxy = async (targetPreview: string): Promise<void> => {
     if (proxyStarted) return;
     proxyStarted = true;
-    const objectUrl = await fetchPagePreviewBlob(hoverPreview);
+    const objectUrl = await fetchPagePreviewBlob(targetPreview);
     if (objectUrl === undefined || !hovered) return;
     mediaWrap.querySelector("video.media-preview")?.remove();
     mountHoverPreview(mediaWrap, row, objectUrl, true);
@@ -288,8 +293,10 @@ function attachHoverPreview(mediaWrap: HTMLElement, row: PanelSnapshot["media"][
     if (mediaWrap.querySelector("video.media-preview") !== null) return;
     hovered = true;
     proxyStarted = false;
+    const hoverPreview = previewUrl();
+    if (hoverPreview === undefined) return;
     if (needsPagePreviewProxy(hoverPreview)) {
-      void attachProxy();
+      void attachProxy(hoverPreview);
       return;
     }
     const direct = mountHoverPreview(mediaWrap, row, hoverPreview);
@@ -297,7 +304,8 @@ function attachHoverPreview(mediaWrap: HTMLElement, row: PanelSnapshot["media"][
     const fallback = (): void => {
       if (settled) return;
       settled = true;
-      void attachProxy();
+      const currentPreview = previewUrl() ?? hoverPreview;
+      void attachProxy(currentPreview);
     };
     direct.addEventListener("loadeddata", () => {
       settled = true;
@@ -425,12 +433,13 @@ function renderRows(snapshot: PanelSnapshot): void {
   for (const row of snapshot.media) {
     const item = document.createElement("li");
     item.className = "media-row";
+    item.dataset.mediaHash = row.hash;
 
     const mediaWrap = document.createElement("div");
     mediaWrap.className = "media-thumb-wrap";
     createThumbnail(mediaWrap, row);
     attachHoverPreview(mediaWrap, row);
-    if (mediaWrap.childElementCount > 0) item.append(mediaWrap);
+    if (mediaWrap.childElementCount > 0 || row.preview !== undefined) item.append(mediaWrap);
 
     const details = document.createElement("div");
     details.className = "media-details";
@@ -468,15 +477,19 @@ function renderRows(snapshot: PanelSnapshot): void {
 
     const button = document.createElement("button");
     button.type = "button";
-    button.disabled = row.download_disabled_reason !== undefined;
-    button.textContent = button.disabled ? "Unavailable" : "Download";
+    button.className = "media-download";
+    button.dataset.mediaHash = row.hash;
+    button.dataset.disabled = row.download_disabled_reason !== undefined ? "true" : "false";
+    button.disabled =
+      row.download_disabled_reason !== undefined ||
+      snapshot.downloading.some((entry) => entry.media_hash === row.hash);
+    button.textContent = row.download_disabled_reason !== undefined ? "Unavailable" : "Download";
     button.title = row.download_disabled_reason ?? "";
     button.addEventListener("click", () => {
-      const tabId = snapshot.tab_id;
+      const tabId = lastSnapshot?.tab_id;
       // A row only exists while a tab is active; the guard keeps a stale render from sending an
       // unaddressable command.
       if (tabId === undefined) return;
-      button.disabled = true;
       const sourceSelect = titleLine.querySelector<HTMLSelectElement>("select.media-source-select");
       const selectedSource = sourceSelect?.value;
       const payload: DoDownloadPayload = {
@@ -555,7 +568,8 @@ function scheduleQualityProbe(snapshot: PanelSnapshot): void {
     .then((results) => {
       const quality = parseProbeResults(results);
       if (quality === undefined) return;
-      if (!qualityProbes.resolve(tabId, quality)) return;
+      if (!qualityProbes.resolve(tabId, quality, snapshot.page_url)) return;
+      if (lastSnapshot?.tab_id !== tabId || lastSnapshot?.page_url !== snapshot.page_url) return;
       console.info("[media-downloader] measured page quality", quality.width, quality.height, quality.bitrate ?? "");
       if (lastSnapshot !== undefined) render(lastSnapshot);
     })
@@ -590,15 +604,31 @@ function flushPending(): void {
   if (pendingSnapshot === undefined || dropdownOpen()) return;
   const snapshot = enrichRowsWithMeasuredQuality(pendingSnapshot);
   pendingSnapshot = undefined;
+  rememberPreviews(snapshot);
   lastRowSignature = panelMediaSignature(snapshot.media);
   renderRows(snapshot);
   if (empty) empty.hidden = snapshot.media.length > 0;
   renderStatus(snapshot);
 }
 
+function rememberPreviews(snapshot: PanelSnapshot): void {
+  for (const row of snapshot.media) latestPreviews.set(row.hash, row.preview ?? "");
+}
+
+function syncRowButtons(snapshot: PanelSnapshot): void {
+  if (!list) return;
+  for (const button of Array.from(list.querySelectorAll<HTMLButtonElement>("button.media-download"))) {
+    const hash = button.dataset.mediaHash;
+    if (hash === undefined) continue;
+    const busy = snapshot.downloading.some((entry) => entry.media_hash === hash);
+    button.disabled = button.dataset.disabled === "true" || busy;
+  }
+}
+
 function render(snapshot: PanelSnapshot): void {
   lastSnapshot = snapshot;
   activeTabId = snapshot.tab_id;
+  rememberPreviews(snapshot);
   scheduleQualityProbe(snapshot);
   const enriched = enrichRowsWithMeasuredQuality(snapshot);
   if (!list || !empty || !statusLine || !pageTitle) return;
@@ -613,8 +643,11 @@ function render(snapshot: PanelSnapshot): void {
       empty.hidden = enriched.media.length > 0;
     }
   } else {
+    // Returning to the already-rendered signature drops any older deferred snapshot.
+    pendingSnapshot = undefined;
     empty.hidden = enriched.media.length > 0;
   }
+  syncRowButtons(snapshot);
   renderStatus(snapshot);
 }
 

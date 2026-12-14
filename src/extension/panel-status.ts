@@ -118,5 +118,5 @@ export function statusPresentation(
   notifications: readonly PanelNotificationRow[],
 ): StatusPresentation {
   if (downloading.length > 0) return downloadPresentation(downloading);
-  return notificationPresentation(notifications[0]) ?? { tone: "idle", label: "Ready" };
+  return notificationPresentation(notifications[notifications.length - 1]) ?? { tone: "idle", label: "Ready" };
 }

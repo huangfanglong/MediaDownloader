@@ -100,4 +100,13 @@ describe("panel status presentation", () => {
       statusPresentation([download("downloading", 7)], [notice("download_complete")]),
     ).toMatchObject({ label: "Downloading", percent: 7 });
   });
+
+  it("shows the newest notification after earlier failures", () => {
+    expect(
+      statusPresentation(
+        [],
+        [notice("download_error", "old failure"), notice("download_success", "new success.mp4")],
+      ),
+    ).toMatchObject({ tone: "success", label: "Download complete" });
+  });
 });

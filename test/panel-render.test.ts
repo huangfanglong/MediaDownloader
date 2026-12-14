@@ -26,6 +26,7 @@ const snapshot = (overrides: Record<string, unknown> = {}): Record<string, unkno
 interface PanelHarness {
   listeners: Array<(message: unknown) => void>;
   executeScript: ReturnType<typeof vi.fn>;
+  sent: unknown[];
   list: HTMLElement;
   title: HTMLElement;
 }
@@ -45,10 +46,14 @@ async function bootPanel(): Promise<PanelHarness> {
     <button id="cancel-button"></button>
   `;
   const listeners: Array<(message: unknown) => void> = [];
+  const sent: unknown[] = [];
   const executeScript = vi.fn(async () => [] as Array<{ result?: unknown }>);
   (globalThis as never as { chrome: unknown }).chrome = {
     runtime: {
-      sendMessage: async () => undefined,
+      sendMessage: async (message: unknown) => {
+        sent.push(message);
+        return undefined;
+      },
       onMessage: { addListener: (listener: (message: unknown) => void) => listeners.push(listener) },
     },
     scripting: { executeScript },
@@ -58,6 +63,7 @@ async function bootPanel(): Promise<PanelHarness> {
   return {
     listeners,
     executeScript,
+    sent,
     list: document.getElementById("media-list") as HTMLElement,
     title: document.getElementById("page-title") as HTMLElement,
   };
@@ -143,6 +149,36 @@ describe("panel DOM boundary", () => {
     expect(options.world).toBe("MAIN");
     // self-contained probe function: it runs in the page, not in the panel
     expect(typeof options.func).toBe("function");
+    vi.useRealTimers();
+  });
+
+  it("re-enables Download after a download finishes and accepts a second click", async () => {
+    const panel = await bootPanel();
+    deliver(panel, snapshot());
+    const button = panel.list.querySelector("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    button.click();
+    deliver(panel, snapshot({ downloading: [{ download_id: "d1", status: "downloading", media_hash: row.hash }] }));
+    expect(button.disabled).toBe(true);
+    deliver(panel, snapshot({ downloading: [], notifications: [{ type: "download_success" }] }));
+    expect(button.disabled).toBe(false);
+    button.click();
+    const downloads = panel.sent.filter(
+      (message) => (message as { msg?: { name?: string } })?.msg?.name === "do_download",
+    );
+    expect(downloads).toHaveLength(2);
+    vi.useRealTimers();
+  });
+
+  it("sends the current tab id when two tabs have the same media rows", async () => {
+    const panel = await bootPanel();
+    deliver(panel, snapshot({ tab_id: 7, page_url: "https://site.test/a" }));
+    deliver(panel, snapshot({ tab_id: 9, page_url: "https://site.test/b" }));
+    (panel.list.querySelector("button") as HTMLButtonElement).click();
+    const download = panel.sent.find(
+      (message) => (message as { msg?: { name?: string } })?.msg?.name === "do_download",
+    ) as { msg: { data: { tab_id: number } } } | undefined;
+    expect(download?.msg.data.tab_id).toBe(9);
     vi.useRealTimers();
   });
 });

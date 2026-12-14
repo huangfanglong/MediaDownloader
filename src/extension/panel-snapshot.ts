@@ -35,6 +35,8 @@ export interface PanelMediaRow {
 export interface PanelDownloadRow {
   download_id: string;
   status: string;
+  /** Media row this transfer belongs to, when known. */
+  media_hash?: string;
   percent?: number;
   fetched_bytes_count?: number;
   bitrate?: number;
@@ -61,9 +63,18 @@ export interface PanelSnapshotInput {
   media: ReadonlyMap<string, MediaItem> | readonly MediaItem[];
   downloading: ReadonlyMap<
     string,
-    { status: string; percent?: number; fetched_bytes_count?: number; bitrate: number }
+    {
+      status: string;
+      percent?: number;
+      fetched_bytes_count?: number;
+      bitrate: number;
+      media?: { hash?: string };
+    }
   >;
-  notifications: ReadonlyMap<string, { type: string; message?: string; details?: string }>;
+  notifications: ReadonlyMap<
+    string,
+    { type: string; message?: string; details?: string; has_drm?: boolean }
+  >;
 }
 
 const toArray = (media: PanelSnapshotInput["media"]): MediaItem[] =>
@@ -221,7 +232,9 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
     ...(previewUrl(item) !== undefined ? { preview: previewUrl(item) } : {}),
     ...(item.type === "mpd_playlist"
       ? { download_disabled_reason: "DASH downloads are not supported yet" }
-      : {}),
+      : item.has_drm === true
+        ? { download_disabled_reason: "Protected media cannot be downloaded" }
+        : {}),
     ...((): { source: PanelMediaRow["source"]; sources: NonNullable<PanelMediaRow["sources"]> } => {
       if (item.hls_url !== undefined) {
         return {
@@ -251,12 +264,16 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
     downloading: [...input.downloading.entries()].map(([downloadId, entry]) => ({
       download_id: downloadId,
       status: entry.status,
+      ...(entry.media?.hash !== undefined ? { media_hash: entry.media.hash } : {}),
       ...(entry.percent !== undefined ? { percent: entry.percent } : {}),
       ...(entry.fetched_bytes_count !== undefined ? { fetched_bytes_count: entry.fetched_bytes_count } : {}),
       ...(entry.bitrate !== undefined ? { bitrate: entry.bitrate } : {}),
     })),
     notifications: [...input.notifications.values()].map((notification) => ({
-      type: notification.type,
+      type:
+        notification.type === "download_error" && notification.has_drm === true
+          ? "download_with_drm_failed"
+          : notification.type,
       ...(notification.message !== undefined
         ? { message: notification.message }
         : notification.details !== undefined
@@ -396,9 +413,11 @@ function parseDownloadRow(value: unknown): PanelDownloadRow | undefined {
   const percent = asFiniteNumber(value.percent);
   const fetched = asFiniteNumber(value.fetched_bytes_count);
   const bitrate = asFiniteNumber(value.bitrate);
+  const mediaHash = asString(value.media_hash);
   return {
     download_id: downloadId,
     status,
+    ...(mediaHash !== undefined && mediaHash.length > 0 ? { media_hash: mediaHash } : {}),
     ...(percent !== undefined ? { percent } : {}),
     ...(fetched !== undefined ? { fetched_bytes_count: fetched } : {}),
     ...(bitrate !== undefined ? { bitrate } : {}),
@@ -444,6 +463,6 @@ export function decodePanelSnapshot(wire: unknown): PanelSnapshot | undefined {
     ...(defaultAction !== undefined ? { default_action: defaultAction } : {}),
     media: media.slice(0, MAX_MEDIA_ROWS).map(parseMediaRow).filter(notUndefined),
     downloading: downloading.slice(0, MAX_DOWNLOADS).map(parseDownloadRow).filter(notUndefined),
-    notifications: notifications.slice(0, MAX_NOTIFICATIONS).map(parseNotificationRow).filter(notUndefined),
+    notifications: notifications.slice(-MAX_NOTIFICATIONS).map(parseNotificationRow).filter(notUndefined),
   };
 }
