@@ -67,10 +67,14 @@ export interface TabInfo {
 
 export interface TabsGateway {
   get(tabId: number): Promise<TabInfo | undefined>;
-  query(query: { url?: string; active?: boolean; currentWindow?: boolean }): Promise<TabInfo[]>;
+  query(query: { url?: string; active?: boolean; currentWindow?: boolean; windowId?: number }): Promise<TabInfo[]>;
   onRemoved(handler: (tabId: number) => void): () => void;
   onUpdated(handler: (tabId: number, info: { url?: string; status?: string }) => void): () => void;
   onActivated(handler: (info: { tabId: number; windowId: number }) => void): () => void;
+}
+
+export interface WindowsGateway {
+  onFocusChanged(handler: (windowId: number) => void): () => void;
 }
 
 export interface WebRequestFilter {
@@ -193,6 +197,7 @@ export interface BrowserGateway {
   runtime: RuntimeGateway;
   network: NetworkGateway;
   tabs: TabsGateway;
+  windows: WindowsGateway;
   webRequest: WebRequestGateway;
   downloads: DownloadsGateway;
   storage: { local: StorageAreaLike; session: StorageAreaLike };

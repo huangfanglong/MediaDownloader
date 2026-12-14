@@ -57,6 +57,7 @@ export interface FakeGateway extends BrowserGateway {
     tab?: TabInfo,
   ): Promise<void>;
   triggerTabActivated(tabId: number, windowId?: number): void;
+  triggerWindowFocus(windowId: number): void;
   triggerTabUpdated(tabId: number, info: { url?: string }): void;
   triggerTabRemoved(tabId: number): void;
   contentSends: Envelope[];
@@ -78,6 +79,7 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
   >();
   let lastServiceResponse: unknown;
   const activatedHandlers = new Set<(info: { tabId: number; windowId: number }) => void>();
+  const windowFocusHandlers = new Set<(windowId: number) => void>();
   const tabRemovedHandlers = new Set<(tabId: number) => void>();
   const tabUpdatedHandlers = new Set<(tabId: number, info: { url?: string }) => void>();
   let sendHeadersHandler: ((details: Record<string, unknown>) => void) | undefined;
@@ -135,7 +137,7 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
         active: true,
         windowId: 1,
       }),
-      query: async () => [{ id: 7, url: tabUrl, title: "Test Page" }],
+      query: async () => [{ id: 7, url: tabUrl, title: "Test Page", windowId: 1 }],
       onRemoved: (handler) => {
         tabRemovedHandlers.add(handler);
         return () => tabRemovedHandlers.delete(handler);
@@ -147,6 +149,12 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
       onActivated: (handler) => {
         activatedHandlers.add(handler);
         return () => activatedHandlers.delete(handler);
+      },
+    },
+    windows: {
+      onFocusChanged: (handler) => {
+        windowFocusHandlers.add(handler);
+        return () => windowFocusHandlers.delete(handler);
       },
     },
     webRequest: {
@@ -265,6 +273,9 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
     },
     triggerTabActivated: (tabId, windowId = 1) => {
       for (const handler of activatedHandlers) handler({ tabId, windowId });
+    },
+    triggerWindowFocus: (windowId) => {
+      for (const handler of windowFocusHandlers) handler(windowId);
     },
     triggerTabUpdated: (tabId, info) => {
       for (const handler of tabUpdatedHandlers) handler(tabId, info);

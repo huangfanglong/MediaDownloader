@@ -276,6 +276,9 @@ export class MediaDownloaderService {
   /** Serialises menu rebuilds so a `removeAll`/`create` pair cannot interleave with another. */
   private contextMenuTail: Promise<void> = Promise.resolve();
   private markReady!: () => void;
+  /** Window that currently owns keyboard focus, plus each window's last active tab. */
+  private focusedWindowId: number | undefined;
+  private readonly activeTabByWindow = new Map<number, number>();
 
   constructor(options: ServiceWorkerOptions) {
     this.gateway = options.gateway;
@@ -448,9 +451,12 @@ export class MediaDownloaderService {
 
   /** Track the active tab from boot; later kept in sync by `tabs.onActivated`. */
   private async resolveCurrentTab(): Promise<void> {
-    if (this.session.current_win_tab.tab_id !== undefined) return;
     const [active] = await this.gateway.tabs.query({ active: true, currentWindow: true }).catch(() => []);
     if (active?.id !== undefined) {
+      this.focusedWindowId = active.windowId;
+      if (active.windowId !== undefined) {
+        this.activeTabByWindow.set(active.windowId, active.id);
+      }
       this.session.current_win_tab = {
         tab_id: active.id,
         ...(active.windowId !== undefined ? { win_id: active.windowId } : {}),
@@ -631,6 +637,28 @@ export class MediaDownloaderService {
     this.disposers.push(
       this.gateway.tabs.onActivated(({ tabId, windowId }) => {
         void this.ready.then(() => {
+          this.activeTabByWindow.set(windowId, tabId);
+          if (this.focusedWindowId === undefined || this.focusedWindowId === windowId) {
+            this.session.current_win_tab = { tab_id: tabId, win_id: windowId };
+            void this.publish();
+          }
+        });
+      }),
+    );
+    this.disposers.push(
+      this.gateway.windows.onFocusChanged((windowId) => {
+        if (windowId < 0) return;
+        void this.ready.then(async () => {
+          this.focusedWindowId = windowId;
+          let tabId = this.activeTabByWindow.get(windowId);
+          if (tabId === undefined) {
+            const [active] = await this.gateway.tabs
+              .query({ active: true, windowId })
+              .catch(() => []);
+            tabId = active?.id;
+            if (tabId !== undefined) this.activeTabByWindow.set(windowId, tabId);
+          }
+          if (tabId === undefined) return;
           this.session.current_win_tab = { tab_id: tabId, win_id: windowId };
           void this.publish();
         });

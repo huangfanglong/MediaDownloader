@@ -311,6 +311,17 @@ const workerBusGateway = (): WorkerBusGateway => ({
   openWorkerChannel: () => new BroadcastChannel(WORKER_SERVICE_CHANNEL),
 });
 
+const windowsGateway = (): { onFocusChanged(handler: (windowId: number) => void): () => void } => {
+  const api = chromeApi();
+  return {
+    onFocusChanged: (handler) => {
+      const listener = (windowId: number): void => handler(windowId);
+      api.windows.onFocusChanged.addListener(listener);
+      return () => api.windows.onFocusChanged.removeListener(listener);
+    },
+  };
+};
+
 /** Build the real Chrome gateway. */
 export function createChromeGateway(): BrowserGateway {
   const api = chromeApi();
@@ -318,6 +329,7 @@ export function createChromeGateway(): BrowserGateway {
     runtime: runtimeGateway(),
     network: networkGateway(),
     tabs: tabsGateway(),
+    windows: windowsGateway(),
     webRequest: webRequestGateway(),
     downloads: downloadsGateway(),
     storage: { local: storageArea(api.storage.local), session: storageArea(api.storage.session) },

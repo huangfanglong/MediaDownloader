@@ -144,6 +144,42 @@ describe("MV3 lifecycle hardening", () => {
     service.stop();
   });
 
+  it("follows window focus and ignores activation in an unfocused window", async () => {
+    const entries = new Map<string, string | Uint8Array>();
+    const gateway = createFakeGateway("https://site.test/watch", entries);
+    gateway.tabs.query = async (query) => {
+      if (query.windowId === 2) {
+        return [{ id: 9, url: "https://site.test/watch", windowId: 2 }];
+      }
+      return [{ id: 7, url: "https://site.test/watch", windowId: 1 }];
+    };
+    const hub = new FakeChannelHub();
+    const service = new MediaDownloaderService({
+      gateway,
+      fetchImpl: createFetch(entries),
+      opfsRoot: async () => createFakeOpfs().root,
+      now: () => 1_700_000_000_000,
+      workerClient: new WorkerClient({
+        channel: hub.endpoint("service"),
+        offscreen: gateway.offscreen,
+        offscreenUrl: "chrome-extension://fake/factory/factory.html",
+        readyTimeoutMs: 200,
+      }),
+    });
+    await service.start();
+    expect(service.getSession().current_win_tab.tab_id).toBe(7);
+    gateway.triggerWindowFocus(2);
+    await flush();
+    expect(service.getSession().current_win_tab.tab_id).toBe(9);
+    gateway.triggerTabActivated(11, 2);
+    await flush();
+    expect(service.getSession().current_win_tab.tab_id).toBe(11);
+    gateway.triggerTabActivated(12, 3);
+    await flush();
+    expect(service.getSession().current_win_tab.tab_id).toBe(11);
+    service.stop();
+  });
+
   it("persists session state JSON-safe so a restarted worker can restore it", async () => {
     const harness = createHarness({
       masterUrl: "https://cdn.test/master.m3u8",
