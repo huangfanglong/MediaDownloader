@@ -80,6 +80,7 @@ const INIT_URL_KEYS = ["init_segment_url", "initSegmentUrl", "init_url", "initUr
 const DRM_KEYS = ["drm", "key_systems", "content_protection"] as const;
 
 const MIME_MEDIA_PATTERN = /^(?:video|audio)\//i;
+const VIDEO_MIME_PATTERN = /^video\//i;
 const MEDIA_EXT_PATTERN = /\.(?:mp4|m4s|m2ts|ts|webm|mkv|m4v|mov|m4a|mp3|aac|ogg|opus)$/i;
 
 // ---------------------------------------------------------------------------
@@ -223,6 +224,17 @@ export function findJsonMediaTracks(value: unknown, baseUrl: URL): JsonManifestT
 
 /** DRM markers anywhere in the document mark the whole manifest as protected. */
 function manifestHasDrm(value: unknown): boolean {
+  const meaningful = (flag: unknown): boolean => {
+    if (flag === null || flag === undefined || flag === false) return false;
+    if (flag === true) return true;
+    if (typeof flag === "string") {
+      const normalized = flag.trim().toLowerCase();
+      return normalized.length > 0 && normalized !== "none" && normalized !== "clear" && normalized !== "false";
+    }
+    if (Array.isArray(flag)) return flag.some(meaningful);
+    if (typeof flag === "object") return Object.values(flag as Record<string, unknown>).some(meaningful);
+    return false;
+  };
   const seen = new Set<unknown>();
   const stack: unknown[] = [value];
   while (stack.length > 0) {
@@ -238,10 +250,7 @@ function manifestHasDrm(value: unknown): boolean {
     seen.add(node);
     for (const key of DRM_KEYS) {
       const flag = record[key];
-      if (flag === true) return true;
-      if (Array.isArray(flag) && flag.length > 0) return true;
-      if (asRecord(flag) !== undefined) return true;
-      if (typeof flag === "string" && flag.length > 0) return true;
+      if (record[key] !== undefined && meaningful(flag)) return true;
     }
     for (const child of Object.values(record)) stack.push(child);
   }
@@ -261,7 +270,7 @@ export function selectBestVideoTrack(
 ): JsonManifestTrack | undefined {
   if (tracks.length === 0) return undefined;
   const isVideo = (track: JsonManifestTrack): boolean =>
-    (track.mimeType !== undefined && MIME_MEDIA_PATTERN.test(track.mimeType)) ||
+    (track.mimeType !== undefined && VIDEO_MIME_PATTERN.test(track.mimeType)) ||
     (track.width !== undefined && track.height !== undefined);
   const video = tracks.filter(isVideo);
   const pool = video.length > 0 ? video : tracks;

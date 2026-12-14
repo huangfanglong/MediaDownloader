@@ -151,6 +151,26 @@ describe("parseJsonMediaManifest", () => {
     expect(selectBestVideoTrack([audio])?.bitrate).toBe(128_000);
     expect(selectBestVideoTrack([])).toBeUndefined();
   });
+
+  it("keeps the video track when an audio track has a higher bitrate", () => {
+    const video = { mimeType: "video/mp4", bitrate: 1_000_000, width: 1280, height: 720, segments: [] };
+    const audio = { mimeType: "audio/mp4", bitrate: 2_000_000, segments: [] };
+    expect(selectBestVideoTrack([video, audio])?.mimeType).toBe("video/mp4");
+  });
+
+  it("does not treat empty DRM placeholders or 'none' as protection", () => {
+    const valid = {
+      video: {
+        mime_type: "video/mp4",
+        key_systems: {},
+        content_protection: "none",
+        segments: [{ url: "https://cdn.test/seg.m4s" }],
+      },
+    };
+    const parsed = parseJsonMediaManifest(JSON.stringify(valid), JSON_MANIFEST_BASE_URL);
+    expect(parsed.tag).toBe("Ok");
+    if (parsed.tag === "Ok") expect(parsed.value.playlist.hasDrm).toBe(false);
+  });
 });
 
 describe("engine: JSON manifest candidates", () => {
