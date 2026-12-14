@@ -141,18 +141,35 @@ export function decode(value: unknown, limits: DecodeLimits = {}): unknown {
   const walk = (input: unknown, depth: number): unknown => {
     if (depth > maxDepth) throw new Error("serde decode: maximum depth exceeded");
     if (nodes++ > maxNodes) throw new Error("serde decode: maximum node count exceeded");
-    if (input === null || typeof input !== "object") return input;
+    if (input === null || typeof input !== "object") {
+      throw new Error("serde decode: value is not tagged");
+    }
     if (seen.has(input as object)) throw new Error("serde decode: cyclic input rejected");
     seen.add(input as object);
 
     const tagged = input as Tagged;
+    if (typeof tagged.__serde_tag !== "string") {
+      throw new Error("serde decode: value is not tagged");
+    }
     switch (tagged.__serde_tag) {
       case "primitive": {
         const primitive = tagged.__serde_val;
+        if (
+          primitive !== null &&
+          primitive !== undefined &&
+          typeof primitive !== "string" &&
+          typeof primitive !== "number" &&
+          typeof primitive !== "boolean"
+        ) {
+          throw new Error("serde decode: primitive payload must be a primitive");
+        }
         if (typeof primitive === "string") wireString(primitive, "primitive value");
         return primitive;
       }
       case "array": {
+        if (!Array.isArray(tagged.__serde_val)) {
+          throw new Error("serde decode: array payload must be an array");
+        }
         const entries = tagged.__serde_val as EncodedValue[];
         if (entries.length > maxCollectionLength) throw new Error("serde decode: collection too large");
         return entries.map((entry) => walk(entry, depth + 1));
@@ -169,13 +186,24 @@ export function decode(value: unknown, limits: DecodeLimits = {}): unknown {
         return new Headers(entries);
       }
       case "set": {
+        if (!Array.isArray(tagged.__serde_val)) {
+          throw new Error("serde decode: set payload must be an array");
+        }
         const entries = tagged.__serde_val as EncodedValue[];
         if (entries.length > maxCollectionLength) throw new Error("serde decode: collection too large");
         return new Set(entries.map((entry) => walk(entry, depth + 1)));
       }
       case "map": {
+        if (!Array.isArray(tagged.__serde_val)) {
+          throw new Error("serde decode: map payload must be an array");
+        }
         const pairs = tagged.__serde_val as Array<[EncodedValue, EncodedValue]>;
         if (pairs.length > maxCollectionLength) throw new Error("serde decode: collection too large");
+        for (const pair of pairs) {
+          if (!Array.isArray(pair) || pair.length !== 2) {
+            throw new Error("serde decode: malformed map entry");
+          }
+        }
         return new Map(
           pairs.map(([key, entry]) => [walk(key, depth + 1), walk(entry, depth + 1)] as const),
         );
