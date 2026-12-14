@@ -62,6 +62,7 @@ import {
 import { DownloadQueue } from "../transfer/queue.js";
 import {
   createDefaultSettings,
+  applySetDefaultAction,
   applySettingsMutation,
   decodeState,
   effectiveDefaultAction,
@@ -1186,6 +1187,94 @@ export class MediaDownloaderService {
           this.settings.smartnaming.compiled = loadSmartnaming(this.settings.smartnaming.source);
           await this.persistSettings();
           return;
+        case MSG.contentToService.TosAccepted:
+          this.settings.agreed_with_tos = true;
+          await this.persistSettings();
+          return;
+        case MSG.contentToService.SetDefaultAction: {
+          const payload = data as { hostname?: unknown; action?: unknown } | null;
+          if (payload === null || typeof payload !== "object") return;
+          const result = applySetDefaultAction(this.settings, payload as never);
+          if (!result.changed) return;
+          this.settings = result.state;
+          for (const entry of this.session.discovered.values()) {
+            if (entry.meta !== undefined) {
+              entry.meta.default_action = effectiveDefaultAction(this.settings, entry.meta.url);
+            }
+          }
+          await this.persistSettings();
+          await this.publish();
+          return;
+        }
+        case MSG.contentToService.DismissBanner:
+        case MSG.contentToService.ShowReviewPage:
+        case MSG.contentToService.ResetSuspiciousSaveas:
+          // Present in the shipped command catalogue; the rebuilt UI has no banner, review
+          // prompt, or suspicious-save-as state to clear. Acknowledge without side effects.
+          return;
+        case MSG.contentToService.RmDownload: {
+          const id = (data as { browser_download_id?: unknown } | null)?.browser_download_id;
+          if (typeof id !== "number") return;
+          for (const [key, record] of this.settings.downloaded) {
+            if (record.browser_download_id === id) this.settings.downloaded.delete(key);
+          }
+          this.session.transient_history = this.session.transient_history.filter(
+            (record) => record.browser_download_id !== id,
+          );
+          await this.persistSettings();
+          await this.publish();
+          return;
+        }
+        case MSG.contentToService.RetryDownload: {
+          const payload = data as { tab_id?: unknown; media_hash?: unknown } | null;
+          if (typeof payload?.tab_id !== "number" || typeof payload.media_hash !== "string") return;
+          await this.startDownload({ tab_id: payload.tab_id, media_hash: payload.media_hash });
+          return;
+        }
+        case MSG.contentToService.UpdateMediaPreferredEntry: {
+          const payload = data as { media_hash?: unknown; playlist_index?: unknown } | null;
+          if (typeof payload?.media_hash !== "string" || !Number.isInteger(payload.playlist_index)) return;
+          const tabId = this.session.current_win_tab.tab_id;
+          if (tabId === undefined) return;
+          const media = this.engine.mediaForTab(tabId).get(payload.media_hash);
+          const index = payload.playlist_index as number;
+          if (media?.playlist === undefined || index < 0 || index >= media.playlist.length) return;
+          media.preferred_entry = index;
+          this.refreshTab(tabId);
+          await this.publish();
+          return;
+        }
+        case MSG.contentToService.ClearCompleted:
+          this.session.transient_history = [];
+          for (const [id, notification] of this.session.notifications) {
+            if (notification.type === "download_success") {
+              this.session.notifications.delete(id);
+            }
+          }
+          await this.publish();
+          return;
+        case MSG.contentToService.RmCustomStrings:
+          this.settings.custom_strings = { addon: new Map(), web: new Map() };
+          await this.persistSettings();
+          return;
+        case MSG.contentToService.UpdateCustomWebString:
+        case MSG.contentToService.UpdateCustomAddonString: {
+          const payload = data as { key?: unknown; value?: unknown } | null;
+          if (typeof payload?.key !== "string" || typeof payload.value !== "string") return;
+          const map = name === MSG.contentToService.UpdateCustomWebString
+            ? this.settings.custom_strings.web
+            : this.settings.custom_strings.addon;
+          map.set(payload.key, payload.value);
+          await this.persistSettings();
+          return;
+        }
+        case MSG.contentToService.Redock: {
+          const mode = (data as { mode?: unknown } | null)?.mode;
+          if (mode !== "popup" && mode !== "sidebar" && mode !== "window") return;
+          this.settings.dockmode = mode;
+          await this.persistSettings();
+          return;
+        }
         default:
           return;
       }
