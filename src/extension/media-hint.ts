@@ -205,8 +205,11 @@ export function chooseBestHints(hints: readonly PageMediaHint[], limit = 12): Pa
     }
     return { hint, rank: url ? fileHintRank(url) : 1 };
   });
-  const muxed = scored.filter((entry) => entry.rank === 0);
-  const chosen = muxed.length > 0 ? muxed : scored;
+  const muxed = scored.filter((entry) => entry.hint.kind === "file" && entry.rank === 0);
+  // Manifest hints are never outranked by a progressive file; a page often exposes both.
+  const chosen = scored.filter(
+    (entry) => entry.hint.kind !== "file" || muxed.length === 0 || entry.rank === 0,
+  );
   const seen = new Set<string>();
   const result: PageMediaHint[] = [];
   for (const entry of chosen) {

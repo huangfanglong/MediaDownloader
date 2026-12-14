@@ -664,6 +664,7 @@ function renderedVideos(root: Document | ShadowRoot): HTMLVideoElement[] {
 
 function pageRenderedQuality(document: Document): RenderedQuality | undefined {
   const videos = renderedVideos(document);
+  if (videos.length !== 1) return undefined;
   const video = videos.find((candidate) => !candidate.paused && candidate.videoWidth > 0) ??
     videos.find((candidate) => candidate.videoWidth > 0);
   if (video === undefined) return undefined;
@@ -693,6 +694,27 @@ const HLS_PAGE_PROBE_MANIFEST_MAX = 8 * 1024 * 1024;
 const HLS_PAGE_PROBE_SEGMENT_MAX = 3 * 1024 * 1024;
 interface HlsPageQuality { width: number; height: number; bitrate?: number }
 const hlsPageQualityCache = new Map<string, { at: number; quality?: HlsPageQuality }>();
+const HLS_PAGE_QUALITY_CACHE_MAX = 100;
+const HLS_PAGE_QUALITY_TTL_MS = 5 * 60_000;
+
+function cachedPageQuality(cacheKey: string): { at: number; quality?: HlsPageQuality } | undefined {
+  const cached = hlsPageQualityCache.get(cacheKey);
+  if (cached === undefined) return undefined;
+  if (Date.now() - cached.at > HLS_PAGE_QUALITY_TTL_MS) {
+    hlsPageQualityCache.delete(cacheKey);
+    return undefined;
+  }
+  return cached;
+}
+
+function rememberPageQuality(cacheKey: string, quality?: HlsPageQuality): void {
+  hlsPageQualityCache.set(cacheKey, { at: Date.now(), ...(quality === undefined ? {} : { quality }) });
+  while (hlsPageQualityCache.size > HLS_PAGE_QUALITY_CACHE_MAX) {
+    const oldest = hlsPageQualityCache.keys().next();
+    if (oldest.done) break;
+    hlsPageQualityCache.delete(oldest.value);
+  }
+}
 
 async function readLimitedBody(response: Response, maxBytes: number): Promise<Uint8Array | undefined> {
   const reader = response.body?.getReader();
@@ -755,13 +777,13 @@ async function pageHlsQuality(
     return undefined;
   }
   if (manifestUrl.protocol !== "http:" && manifestUrl.protocol !== "https:") return undefined;
-  const cached = hlsPageQualityCache.get(manifestUrl.href);
+  const cached = cachedPageQuality(manifestUrl.href);
   if (cached !== undefined && Date.now() - cached.at < 60_000) return cached.quality;
   let quality: HlsPageQuality | undefined;
   try {
     const manifestBytes = await fetchPageBytes(manifestUrl.href, fetchImpl, HLS_PAGE_PROBE_MANIFEST_MAX);
     if (manifestBytes === undefined) {
-      hlsPageQualityCache.set(manifestUrl.href, { at: Date.now() });
+      rememberPageQuality(manifestUrl.href);
       return undefined;
     }
     const parsed = parsePlaylist(new TextDecoder().decode(manifestBytes), manifestUrl);
@@ -803,7 +825,7 @@ async function pageHlsQuality(
   } catch {
     quality = undefined;
   }
-  hlsPageQualityCache.set(manifestUrl.href, { at: Date.now(), ...(quality !== undefined ? { quality } : {}) });
+  rememberPageQuality(manifestUrl.href, quality);
   return quality;
 }
 

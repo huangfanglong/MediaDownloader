@@ -486,7 +486,7 @@ export function installContentBridge(
           typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
         variants.push({
           url: variant.url,
-          ...(typeof variant.audio_url === "string" && variant.audio_url.length <= MAX_CAPTURED_URL_LENGTH
+          ...(typeof variant.audio_url === "string" && variant.audio_url.length > 0 && variant.audio_url.length <= MAX_CAPTURED_URL_LENGTH
             ? { audio_url: variant.audio_url }
             : {}),
           ...(typeof variant.mime === "string" ? { mime: variant.mime.slice(0, 64) } : {}),
@@ -501,7 +501,7 @@ export function installContentBridge(
       hints.push({
         url: hint.url,
         ...(variants.length > 0 ? { variants } : {}),
-        ...(typeof hint.audio_url === "string" && hint.audio_url.length <= MAX_CAPTURED_URL_LENGTH
+        ...(typeof hint.audio_url === "string" && hint.audio_url.length > 0 && hint.audio_url.length <= MAX_CAPTURED_URL_LENGTH
           ? { audio_url: hint.audio_url }
           : {}),
         ...(typeof hint.thumbnail === "string" && hint.thumbnail.length <= 2048
@@ -519,7 +519,7 @@ export function installContentBridge(
         ...(typeof hint.title === "string" ? { title: hint.title.slice(0, 300) } : {}),
         ...(typeof hint.identity === "string" ? { identity: hint.identity.slice(0, 200) } : {}),
         ...(hint.allow_segment === true ? { allow_segment: true } : {}),
-        ...(typeof hint.hls_url === "string" && hint.hls_url.length <= MAX_CAPTURED_URL_LENGTH ? { hls_url: hint.hls_url } : {}),
+        ...(typeof hint.hls_url === "string" && hint.hls_url.length > 0 && hint.hls_url.length <= MAX_CAPTURED_URL_LENGTH ? { hls_url: hint.hls_url } : {}),
         ...(typeof hint.rendered_width === "number" && Number.isFinite(hint.rendered_width) && hint.rendered_width > 0
           ? { rendered_width: hint.rendered_width }
           : {}),
