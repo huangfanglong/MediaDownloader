@@ -43,6 +43,7 @@ import {
   defaultVendorBase,
   FfmpegInputTooLargeError,
   FfmpegOutputTooLargeError,
+  FfmpegStagingUnavailableError,
   FfmpegRunner,
   mergeArgs,
   mp3Args,
@@ -138,6 +139,8 @@ export class DownloadWorker {
    */
   private activeFfmpegPlanId: string | undefined;
   private lastFfmpegReportAt = 0;
+  /** Serialises every ffmpeg job so the active-plan log marker has one owner. */
+  private ffmpegTail: Promise<void> = Promise.resolve();
 
   constructor(deps: DownloadWorkerDeps) {
     this.deps = deps;
@@ -699,12 +702,14 @@ export class DownloadWorker {
     extension: string,
     planId: string,
   ): Promise<Result<StagedTransfer, string>> {
-    this.activeFfmpegPlanId = planId;
-    try {
-      return await this.runStagedJob(job, root, filename, extension);
-    } finally {
-      if (this.activeFfmpegPlanId === planId) this.activeFfmpegPlanId = undefined;
-    }
+    return this.enqueueFfmpeg(async () => {
+      this.activeFfmpegPlanId = planId;
+      try {
+        return await this.runStagedJob(job, root, filename, extension);
+      } finally {
+        if (this.activeFfmpegPlanId === planId) this.activeFfmpegPlanId = undefined;
+      }
+    });
   }
 
   /** Body of a staged ffmpeg run; caller owns the active-plan marker. */
@@ -725,10 +730,11 @@ export class DownloadWorker {
         if (error instanceof FfmpegInputTooLargeError || error instanceof FfmpegOutputTooLargeError) {
           return err(error.message);
         }
+        if (!(error instanceof FfmpegStagingUnavailableError)) throw error;
         // Staging unavailable: fall through to the legacy memory path below.
       }
     }
-    const result = await this.runFfmpeg(job);
+    const result = await this.runFfmpegDirect(job);
     if (result.tag === "Err") return result;
     const staged = await createStagedFile(root, filename);
     try {
@@ -742,7 +748,17 @@ export class DownloadWorker {
   }
 
   /** Run an ffmpeg job, turning the byte-input budget into a normal download error. */
-  private async runFfmpeg(job: FfmpegJob): Promise<Result<Uint8Array, string>> {
+  private runFfmpeg(job: FfmpegJob): Promise<Result<Uint8Array, string>> {
+    return this.enqueueFfmpeg(() => this.runFfmpegDirect(job));
+  }
+
+  private enqueueFfmpeg<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.ffmpegTail.then(task);
+    this.ffmpegTail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private async runFfmpegDirect(job: FfmpegJob): Promise<Result<Uint8Array, string>> {
     const ffmpeg = this.deps.ffmpeg;
     if (ffmpeg === undefined) return err("ffmpeg unavailable");
     try {

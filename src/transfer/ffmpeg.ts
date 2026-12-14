@@ -174,7 +174,7 @@ export class FfmpegRunner implements FfmpegRunnerLike {
 
   private async ensureLoaded(): Promise<FFmpeg> {
     if (this.instance !== undefined && this.instance.loaded) return this.instance;
-    this.loading ??= (async () => {
+    const loading = (this.loading ??= (async () => {
       const ffmpeg = new FFmpeg();
       if (this.onLog !== undefined) {
         ffmpeg.on("log", ({ message }) => this.onLog?.(message));
@@ -189,18 +189,34 @@ export class FfmpegRunner implements FfmpegRunnerLike {
       this.instance = ffmpeg;
       console.info("[media-downloader] ffmpeg core ready in", Date.now() - started, "ms");
       return ffmpeg;
-    })();
-    return this.loading;
+    })());
+    try {
+      const instance = await loading;
+      if (this.loading === loading) this.loading = undefined;
+      return instance;
+    } catch (error) {
+      if (this.loading === loading) this.loading = undefined;
+      this.instance = undefined;
+      throw error;
+    }
   }
 
-  run(job: FfmpegJob): Promise<Uint8Array> {
-    const result = this.queue.then(() => this.runExclusive(job));
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(task);
     this.queue = result.then(() => undefined, () => undefined);
     return result;
   }
 
+  run(job: FfmpegJob): Promise<Uint8Array> {
+    return this.enqueue(() => this.runExclusive(job));
+  }
+
   /** Run an FFmpeg job whose output is written straight into an OPFS staging file. */
-  async runToStaging(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void> {
+  runToStaging(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void> {
+    return this.enqueue(() => this.runStagingExclusive(job, target));
+  }
+
+  private async runStagingExclusive(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void> {
     const byteLength = job.inputs.reduce((total, input) => total + (input.bytes?.byteLength ?? 0), 0);
     if (byteLength > this.maxByteInputBytes) throw new FfmpegInputTooLargeError(byteLength, this.maxByteInputBytes);
     const ffmpeg = await this.ensureLoaded();
@@ -229,21 +245,31 @@ export class FfmpegRunner implements FfmpegRunnerLike {
       const mountedPaths = new Map(fileInputs.map((input) => [input.name, `${mountPoint}/${input.name}`]));
       const exitCode = await ffmpeg.exec(args.map((arg) => mountedPaths.get(arg) ?? arg));
       if (exitCode !== 0) throw new Error(`ffmpeg exited with ${exitCode}`);
+      const directory = await target.root.getDirectoryHandle(target.directory, { create: true });
+      let file: File | undefined;
+      try {
+        file = await (await directory.getFileHandle(target.filename)).getFile();
+      } catch {
+        file = undefined;
+      }
+      if (file === undefined || file.size === 0) {
+        await ffmpeg.deleteFile(`/${target.filename}`).catch(() => undefined);
+        throw new FfmpegStagingUnavailableError();
+      }
+    } catch (error) {
+      console.error("[media-downloader] ffmpeg staging failed", job.args.join(" "), String(error));
+      try {
+        this.instance?.terminate();
+      } catch {
+        /* termination is best-effort */
+      }
+      this.instance = undefined;
+      this.loading = undefined;
+      throw error;
     } finally {
       for (const input of byteInputs) await ffmpeg.deleteFile(input.name).catch(() => undefined);
       if (mounted) await ffmpeg.unmount(mountPoint).catch(() => undefined);
       if (mountDirCreated) await ffmpeg.deleteDir(mountPoint).catch(() => undefined);
-    }
-    const directory = await target.root.getDirectoryHandle(target.directory, { create: true });
-    let file: File | undefined;
-    try {
-      file = await (await directory.getFileHandle(target.filename)).getFile();
-    } catch {
-      file = undefined;
-    }
-    if (file === undefined || file.size === 0) {
-      await ffmpeg.deleteFile(`/${target.filename}`).catch(() => undefined);
-      throw new FfmpegStagingUnavailableError();
     }
   }
 

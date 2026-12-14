@@ -20,6 +20,8 @@ const ffmpegState = vi.hoisted(() => ({
   unmounts: [] as string[],
   execArgs: [] as string[][],
   readResult: new Uint8Array([1]),
+  failLoadNext: false,
+  loadCalls: 0,
 }));
 
 vi.mock("@ffmpeg/ffmpeg", () => ({
@@ -29,7 +31,13 @@ vi.mock("@ffmpeg/ffmpeg", () => ({
 
     on(): void {}
 
-    async load(): Promise<void> {}
+    async load(): Promise<void> {
+      ffmpegState.loadCalls += 1;
+      if (ffmpegState.failLoadNext) {
+        ffmpegState.failLoadNext = false;
+        throw new Error("wasm fetch failed");
+      }
+    }
 
     async writeFile(path: string, data: unknown): Promise<void> {
       ffmpegState.writes.push({ path, data });
@@ -149,6 +157,40 @@ describe("ffmpeg job scheduling", () => {
 
     await expect(runner.run(job)).rejects.toThrow("ffmpeg exited with 1");
     await expect(runner.run(job)).resolves.toEqual(new Uint8Array([1]));
+  });
+
+  it("serialises runToStaging with normal runs", async () => {
+    ffmpegState.active = 0;
+    ffmpegState.maxActive = 0;
+    const runner = new FfmpegRunner("https://extension.test/vendor/");
+    const job: FfmpegJob = {
+      inputs: [],
+      args: ["-i", "in", "out.mp4"],
+      outputName: "out.mp4",
+    };
+    const target = {
+      root: {
+        getDirectoryHandle: async () => ({
+          getFileHandle: async (name: string) => ({
+            getFile: async () => new File([new Uint8Array(4096)], name),
+          }),
+        }),
+      },
+      directory: "downloads",
+      filename: "out.mp4",
+    };
+    await Promise.all([runner.run(job), runner.runToStaging(job, target)]);
+    expect(ffmpegState.maxActive).toBe(1);
+  });
+
+  it("retries loading after a transient ffmpeg load failure", async () => {
+    ffmpegState.failLoadNext = true;
+    ffmpegState.loadCalls = 0;
+    const runner = new FfmpegRunner("https://extension.test/vendor/");
+    const job: FfmpegJob = { inputs: [], args: ["out.mp4"], outputName: "out.mp4" };
+    await expect(runner.run(job)).rejects.toThrow("wasm fetch failed");
+    await expect(runner.run(job)).resolves.toEqual(new Uint8Array([1]));
+    expect(ffmpegState.loadCalls).toBe(2);
   });
 });
 
