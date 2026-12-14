@@ -151,6 +151,7 @@
         color: var(--muted);
       }
       .status-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+      .status-live { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
       .status-dot {
         width: 8px;
         height: 8px;
@@ -211,11 +212,13 @@
     </header>
     <ul id="media-list"></ul>
     <div id="empty">No media detected on this page yet.</div>
-    <div id="status" role="status" aria-live="polite" aria-atomic="true" data-tone="idle">
+    <div id="status" data-tone="idle">
       <div class="status-main">
         <span class="status-dot" aria-hidden="true"></span>
-        <span class="status-label" id="status-label">Ready</span>
-        <span class="status-detail" id="status-detail"></span>
+        <span class="status-live" role="status" aria-live="polite" aria-atomic="true">
+          <span class="status-label" id="status-label">Ready</span>
+          <span class="status-detail" id="status-detail"></span>
+        </span>
         <button type="button" id="cancel-button" class="cancel-button" hidden>Cancel</button>
       </div>
       <div class="status-track" id="status-track" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" hidden>

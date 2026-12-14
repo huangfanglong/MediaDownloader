@@ -336,7 +336,7 @@ function createSourceControl(row: PanelSnapshot["media"][number]): HTMLElement |
   }
   const select = document.createElement("select");
   select.className = "media-source-select";
-  select.setAttribute("aria-label", "Download source");
+  select.setAttribute("aria-label", `Download source for ${row.label}`);
   select.title = "Download source: FMT is the direct format stream; HLS is the segmented manifest";
   for (const source of sources) {
     const option = document.createElement("option");
@@ -360,7 +360,7 @@ function createSelectors(
   if (row.variants !== undefined && row.variants.length > 0) {
     qualitySelect = document.createElement("select");
     qualitySelect.className = "media-quality";
-    qualitySelect.setAttribute("aria-label", "Quality");
+    qualitySelect.setAttribute("aria-label", `Quality for ${row.label}`);
     qualitySelect.title =
       row.variants.length > 1
         ? "Quality: codec, resolution and approximate rendition bitrate"
@@ -383,7 +383,7 @@ function createSelectors(
 
   const formatSelect = document.createElement("select");
   formatSelect.className = "media-quality";
-  formatSelect.setAttribute("aria-label", "Output format");
+  formatSelect.setAttribute("aria-label", `Output format for ${row.label}`);
   const selectedVariant = (): { container?: string } | undefined =>
     row.variants?.find((variant) => String(variant.index) === (qualitySelect?.value ?? "0"));
   const autoOption = document.createElement("option");
@@ -484,6 +484,12 @@ function renderRows(snapshot: PanelSnapshot): void {
       row.download_disabled_reason !== undefined ||
       snapshot.downloading.some((entry) => entry.media_hash === row.hash);
     button.textContent = row.download_disabled_reason !== undefined ? "Unavailable" : "Download";
+    button.setAttribute(
+      "aria-label",
+      row.download_disabled_reason !== undefined
+        ? `${row.label}: ${row.download_disabled_reason}`
+        : `Download ${row.label}`,
+    );
     button.title = row.download_disabled_reason ?? "";
     button.addEventListener("click", () => {
       const tabId = lastSnapshot?.tab_id;
