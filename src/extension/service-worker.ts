@@ -368,16 +368,28 @@ export class MediaDownloaderService {
   async start(): Promise<void> {
     try {
       await this.restoreState();
+    } catch (error) {
+      console.error("[media-downloader] service worker restore failed", error);
+      this.session = createSessionState();
+    }
+    try {
       await this.headerReplay.clearStaleRules();
+    } catch (error) {
+      console.error("[media-downloader] stale header rule cleanup failed", error);
+    }
+    try {
       await this.resolveCurrentTab();
       await this.publish();
-      void this.tabHealing.heal();
-      console.info("[media-downloader] service worker ready");
     } catch (error) {
-      console.error("[media-downloader] service worker start failed", error);
-    } finally {
-      this.markReady();
+      console.error("[media-downloader] service worker publish failed", error);
     }
+    try {
+      void this.tabHealing.heal();
+    } catch (error) {
+      console.error("[media-downloader] content script healing failed", error);
+    }
+    console.info("[media-downloader] service worker ready");
+    this.markReady();
   }
 
   stop(): void {
@@ -403,10 +415,15 @@ export class MediaDownloaderService {
       unknown
     >;
     if (sessionStored[SESSION_KEY] !== undefined) {
-      const restored = reconcileRestoredSession(decode(sessionStored[SESSION_KEY]) as SessionState);
-      this.session = restored.session;
-      this.rehydrateDiscovery();
-      this.reportInterruptedDownloads(restored.interrupted);
+      try {
+        const restored = reconcileRestoredSession(decode(sessionStored[SESSION_KEY]) as SessionState);
+        this.session = restored.session;
+        this.rehydrateDiscovery();
+        this.reportInterruptedDownloads(restored.interrupted);
+      } catch (error) {
+        console.error("[media-downloader] stored session could not be restored", error);
+        this.session = createSessionState();
+      }
     }
     if (pruneDownloadHistory(this.settings, this.now())) await this.persistSettings();
   }
@@ -586,31 +603,37 @@ export class MediaDownloaderService {
   private subscribeTabs(): void {
     this.disposers.push(
       this.gateway.tabs.onRemoved((tabId) => {
-        this.engine.clearTab(tabId);
-        this.focusByTab.delete(tabId);
-        this.previewsByTab.delete(tabId);
-        this.observedRequests.delete(tabId);
-        this.session.discovered.delete(tabId);
-        if (this.session.current_win_tab.tab_id === tabId) this.session.current_win_tab = {};
-        void this.publish();
+        void this.ready.then(() => {
+          this.engine.clearTab(tabId);
+          this.focusByTab.delete(tabId);
+          this.previewsByTab.delete(tabId);
+          this.observedRequests.delete(tabId);
+          this.session.discovered.delete(tabId);
+          if (this.session.current_win_tab.tab_id === tabId) this.session.current_win_tab = {};
+          void this.publish();
+        });
       }),
     );
     this.disposers.push(
       this.gateway.tabs.onUpdated((tabId, info) => {
-        // The original drops the tab's discovered media on main-frame navigation.
-        if (info.url !== undefined) {
+        if (info.url === undefined) return;
+        void this.ready.then(() => {
+          // The original drops the tab's discovered media on main-frame navigation.
           this.engine.clearTab(tabId);
+          this.focusByTab.delete(tabId);
           this.previewsByTab.delete(tabId);
           this.observedRequests.delete(tabId);
           this.session.discovered.delete(tabId);
           void this.publish();
-        }
+        });
       }),
     );
     this.disposers.push(
       this.gateway.tabs.onActivated(({ tabId, windowId }) => {
-        this.session.current_win_tab = { tab_id: tabId, win_id: windowId };
-        void this.publish();
+        void this.ready.then(() => {
+          this.session.current_win_tab = { tab_id: tabId, win_id: windowId };
+          void this.publish();
+        });
       }),
     );
   }
@@ -1118,7 +1141,10 @@ export class MediaDownloaderService {
       }
       if (name === MSG.injectedToService.RemoveMedia) {
         const payload = data as { hash: string };
-        if (senderTabId !== undefined) this.engine.removeMedia(senderTabId, payload.hash);
+        if (senderTabId !== undefined) {
+          this.engine.removeMedia(senderTabId, payload.hash);
+          this.refreshTab(senderTabId);
+        }
         await this.publish();
       }
     }

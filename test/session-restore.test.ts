@@ -146,6 +146,17 @@ describe("reconcileRestoredSession", () => {
 });
 
 describe("session restore after a worker restart", () => {
+  it("still clears stale rules and publishes when the stored session is undecodable", async () => {
+    const gateway = createFakeGateway("https://site.test/watch", new Map());
+    gateway.seedDnrSessionRules([42]);
+    await gateway.storage.session.set({ [SESSION_KEY]: { __serde_tag: "mystery" } });
+    const service = makeService(gateway);
+    await service.start();
+    expect(gateway.dnrRemovals).toContain(42);
+    expect(gateway.contentSends.length).toBeGreaterThan(0);
+    service.stop();
+  });
+
   it("reports a download left over from the previous worker as interrupted instead of active", async () => {
     const captured = await captureStoredInFlightSession();
     const gateway = await seedRestartedWorker(captured.raw);
