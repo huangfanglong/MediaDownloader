@@ -898,6 +898,7 @@ export class MediaDownloaderService {
     if (!item) return;
     this.rememberPreview(details.tabId, item);
     debugInfo("detected", item.type, mediaUrl(item), "tab", details.tabId);
+    this.normaliseDetectedUrls(item);
 
     const existing =
       this.findByManifestUrl(details.tabId, item) ?? this.engine.mediaForTab(details.tabId).get(item.hash);
@@ -913,7 +914,6 @@ export class MediaDownloaderService {
       return;
     }
     await this.enrichIfNeeded(item, details.tabId);
-    this.normaliseDetectedUrls(item);
 
     await this.ensureTabMeta(details.tabId).catch(() => undefined);
     const tab = this.engine.mediaForTab(details.tabId);
@@ -1160,20 +1160,20 @@ export class MediaDownloaderService {
             const existing =
               existingHint ?? this.engine.mediaForTab(senderTabId).get(media.hash);
             this.engine.refreshExternal({ ...media, hash: existing?.hash ?? media.hash }, senderTabId);
-            if (existing?.playlist === undefined) await this.enrichIfNeeded(media, senderTabId);
             this.normaliseDetectedUrls(media);
+            if (existing?.playlist === undefined) await this.enrichIfNeeded(media, senderTabId);
             this.refreshTab(senderTabId);
             await this.publish();
             return;
           }
           debugInfo("adapter hint", media.type, mediaUrl(media), "tab", senderTabId);
-          this.rememberPreview(senderTabId, media);
-          const inserted = this.engine.insertExternal(media, senderTabId);
-          if (inserted) {
-            // Adapter hints only carry a URL; enrich only observed or same-origin manifests.
-            // Cross-origin quality metadata is probed in the page context instead (page-hook).
-            await this.enrichIfNeeded(inserted, senderTabId);
-            this.normaliseDetectedUrls(inserted);
+            this.rememberPreview(senderTabId, media);
+            const inserted = this.engine.insertExternal(media, senderTabId);
+            if (inserted) {
+              this.normaliseDetectedUrls(inserted);
+              // Adapter hints only carry a URL; enrich only observed or same-origin manifests.
+              // Cross-origin quality metadata is probed in the page context instead (page-hook).
+              await this.enrichIfNeeded(inserted, senderTabId);
             await this.ensureTabMeta(senderTabId).catch(() => undefined);
             this.refreshTab(senderTabId);
             await this.publish();
@@ -1961,7 +1961,10 @@ export class MediaDownloaderService {
       timestamp: this.now(),
       message: composeFilename(plan),
     });
-    if (this.settings.show_desktop_notifications && !meta.incognito) {
+    const desktopNotification = meta.incognito
+      ? this.settings.show_desktop_notifications_private
+      : this.settings.show_desktop_notifications;
+    if (desktopNotification) {
       await this.gateway.notifications
         .create(plan.download_id, {
           type: "basic",
@@ -2042,6 +2045,7 @@ export class MediaDownloaderService {
 
   /** Menu items for the tab whose media the menu lists (none without an active tab). */
   private contextMenuItems(): ContextMenuItem[] {
+    if (!this.settings.use_context_menu) return [];
     const tabId = this.session.current_win_tab.tab_id;
     if (tabId === undefined) return [];
     return composeContextMenuItems({

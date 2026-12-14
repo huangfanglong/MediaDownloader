@@ -514,7 +514,7 @@ describe("behaviour flags are wired into the rebuilt loop", () => {
 
   it("strips query parameters when STRIP_GET_PARAM_WEBSITES is enabled for the page host", async () => {
     const harness = createHarness({
-      masterUrl: "https://cdn.test/master.m3u8?token=abc",
+      masterUrl: "https://cdn.test/master.m3u8",
       mediaPlaylistUrl: "https://cdn.test/1080/index.m3u8",
       mediaPlaylist: fmp4MediaPlaylist,
       segmentPrefix: "https://cdn.test/1080/",

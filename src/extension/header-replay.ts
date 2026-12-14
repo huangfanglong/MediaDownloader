@@ -182,8 +182,12 @@ export class HeaderReplay {
 
   async remove(ruleIds: number[]): Promise<void> {
     if (ruleIds.length === 0) return;
-    for (const id of ruleIds) this.activeRuleIds.delete(id);
-    await this.network.updateSessionRules({ removeRuleIds: ruleIds }).catch(() => undefined);
+    try {
+      await this.network.updateSessionRules({ removeRuleIds: ruleIds });
+      for (const id of ruleIds) this.activeRuleIds.delete(id);
+    } catch (error) {
+      console.warn("[media-downloader] header rule removal failed", error);
+    }
   }
 
   async clearStaleRules(): Promise<void> {
