@@ -429,6 +429,27 @@ describe("panel snapshot pushes", () => {
     expect(pushes()).toBe(booted + 4);
     harness.service.stop();
   });
+
+  it("warms the download worker when the panel opens", async () => {
+    const harness = createHarness({
+      masterUrl: "https://cdn.test/master.m3u8",
+      mediaPlaylistUrl: "https://cdn.test/1080/index.m3u8",
+      mediaPlaylist: fmp4MediaPlaylist,
+      segmentPrefix: "https://cdn.test/1080/",
+      segments: 1,
+      initBytes: "INIT",
+    });
+    await harness.service.start();
+    const ensureReady = vi.spyOn(WorkerClient.prototype, "ensureReady");
+
+    await harness.gateway.deliverToService({
+      channel: Channel.FromContentToService,
+      msg: { name: REBUILD_MESSAGES.PrewarmWorker, data: null },
+    } as unknown as Envelope);
+
+    expect(ensureReady).toHaveBeenCalledTimes(1);
+    harness.service.stop();
+  });
 });
 
 describe("focus filtering in the panel snapshot (QOL parity)", () => {

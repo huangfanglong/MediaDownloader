@@ -11,6 +11,8 @@ import { Channel, type ChannelValue } from "./channels.js";
 export const REBUILD_MESSAGES = {
   /** content → service (channel 1): ask for a `PanelSnapshot`. */
   RequestSession: "request_session",
+  /** panel → service (channel 1): the panel opened; warm the download worker for its first click. */
+  PrewarmWorker: "prewarm_worker",
   /** service → content (channel 6): serde-encoded `PanelSnapshot`. */
   SessionSnapshot: "session_snapshot",
   /** content → service (channel 1): the page reported which media is focused/playing. */
@@ -38,6 +40,14 @@ export function makeRequestSessionEnvelope(instance?: string): RebuildEnvelope {
       name: REBUILD_MESSAGES.RequestSession,
       data: instance === undefined ? null : { instance },
     },
+    channel: Channel.FromContentToService,
+  };
+}
+
+/** Ask the service to start its offscreen download worker while the user is still choosing. */
+export function makePrewarmWorkerEnvelope(): RebuildEnvelope {
+  return {
+    msg: { name: REBUILD_MESSAGES.PrewarmWorker, data: null },
     channel: Channel.FromContentToService,
   };
 }

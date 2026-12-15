@@ -1145,6 +1145,12 @@ export class MediaDownloaderService {
           }
           return;
         }
+        case REBUILD_MESSAGES.PrewarmWorker: {
+          void this.worker.ensureReady().catch((error) => {
+            console.warn("[media-downloader] download worker prewarm failed", error);
+          });
+          return;
+        }
         case REBUILD_MESSAGES.RequestSession: {
           // A panel that did not receive this worker's last push (newly opened, or opened while
           // the worker was asleep) identifies itself with a per-page-load nonce; anything else is

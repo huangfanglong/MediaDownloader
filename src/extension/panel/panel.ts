@@ -19,6 +19,7 @@ import {
 } from "../../protocol/messages.js";
 import {
   REBUILD_MESSAGES,
+  makePrewarmWorkerEnvelope,
   makeRequestSessionEnvelope,
   type RebuildEnvelope,
 } from "../../protocol/rebuild-messages.js";
@@ -689,6 +690,7 @@ runtime?.onMessage.addListener((message: unknown) => {
   render(snapshot);
 });
 
+sendToService(makePrewarmWorkerEnvelope());
 sendToService(makeRequestSessionEnvelope(PANEL_INSTANCE));
 
 // The worker pushes snapshots on changes; this poll covers messages lost while it was asleep.

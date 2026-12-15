@@ -79,6 +79,20 @@ function deliver(panel: PanelHarness, data: Record<string, unknown>): void {
 }
 
 describe("panel DOM boundary", () => {
+  it("asks the service to warm the download worker as soon as the panel opens", async () => {
+    const panel = await bootPanel();
+    const prewarms = (): number =>
+      panel.sent.filter(
+        (message) =>
+          (message as { msg?: { name?: string } })?.msg?.name === REBUILD_MESSAGES.PrewarmWorker,
+      ).length;
+
+    expect(prewarms()).toBe(1);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(prewarms()).toBe(1);
+    vi.useRealTimers();
+  });
+
   it("keeps the last good rows when a snapshot has an unexpected shape", async () => {
     const panel = await bootPanel();
     deliver(panel, snapshot());
