@@ -45,4 +45,25 @@ describe("page-context manifest fetch", () => {
     expect(result).toEqual({ ok: true, text: "#EXTM3U" });
     expect(credentials).toEqual(["same-origin", "include"]);
   });
+
+  it("reports the readable 403 when the cookie retry is blocked by wildcard CORS", async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ok: false,
+            status: 403,
+            body: { cancel: async () => undefined },
+          };
+        }
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    const result = await fetchPlaylistTextInPage("https://cdn.test/master.m3u8");
+    expect(result).toEqual({ ok: false, error: "HTTP 403" });
+    expect(calls).toBe(2);
+  });
 });

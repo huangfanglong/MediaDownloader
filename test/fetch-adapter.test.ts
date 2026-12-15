@@ -26,6 +26,7 @@ describe("service worker fetch adapter", () => {
       headers,
       signal,
       cache: "no-cache",
+      credentials: "include",
       redirect: "error",
     };
     await fetchAdapter("https://cdn.test/manifest.m3u8", init);
@@ -35,11 +36,12 @@ describe("service worker fetch adapter", () => {
     expect(url).toBe("https://cdn.test/manifest.m3u8");
     expect(requestInit.redirect).toBe("error");
     expect(requestInit.cache).toBe("no-cache");
+    expect(requestInit.credentials).toBe("include");
     expect(requestInit.signal).toBe(signal);
     expect(new Headers(requestInit.headers).get("referer")).toBe("https://site.test/watch");
   });
 
-  it("still forwards a plain headerless request", async () => {
+  it("sends the cookie jar by default for cookie-protected media hosts", async () => {
     const platformFetch = vi.fn(
       async (_url: string, _init?: RequestInit) => new Response("payload"),
     );
@@ -47,6 +49,16 @@ describe("service worker fetch adapter", () => {
 
     await fetchAdapter("https://cdn.test/file.mp4");
     expect(platformFetch.mock.calls[0]?.[0]).toBe("https://cdn.test/file.mp4");
-    expect(platformFetch.mock.calls[0]?.[1]).toBeUndefined();
+    expect((platformFetch.mock.calls[0]?.[1] as RequestInit).credentials).toBe("include");
+  });
+
+  it("keeps an explicit credential mode chosen by the caller", async () => {
+    const platformFetch = vi.fn(
+      async (_url: string, _init?: RequestInit) => new Response("payload"),
+    );
+    vi.stubGlobal("fetch", platformFetch);
+
+    await fetchAdapter("https://cdn.test/file.mp4", { credentials: "omit" });
+    expect((platformFetch.mock.calls[0]?.[1] as RequestInit).credentials).toBe("omit");
   });
 });

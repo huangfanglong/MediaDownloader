@@ -42,7 +42,14 @@ import { DiscoveryEngine, SNIFF_RESOURCE_TYPES, type BehaviourGate } from "../di
 import { buildPlan } from "../plan/build.js";
 import { applyOutputFormat, normalizeOutputFormat, type OutputFormat } from "../plan/output-format.js";
 import { buildPreviewPlan } from "../plan/strategies.js";
-import { fetchBytes, headersForPlan, isCredentialHeader, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
+import {
+  buildCorsResponseRule,
+  fetchBytes,
+  headersForPlan,
+  isCredentialHeader,
+  scopedHeadersFor,
+  type FetchLike,
+} from "../transfer/fetch.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
 import { isMediaOutputExtension } from "../transfer/media-extensions.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
@@ -1529,6 +1536,7 @@ export class MediaDownloaderService {
     if (entry) {
       entry.status = "finalizing";
       this.userCancelled.add(downloadId);
+      console.info("[media-downloader] download cancelled by the user", downloadId);
       // The page may currently be feeding the relay; close it so its next chunk is rejected.
       this.stopRelay(downloadId);
       // A save already handed to the browser is stopped at the browser level.
@@ -1626,9 +1634,21 @@ export class MediaDownloaderService {
     if (entry) entry.status = "downloading";
     await this.publish();
     let outcome: TransferOutcome | undefined;
+    // Sniffed requests report only the initiator origin. Prefer the tab URL when it is the same
+    // origin, because a same-origin page fetch carries its full URL as Referer.
+    const pageUrl =
+      media.initiator !== undefined &&
+      (media.initiator.pathname !== "/" ||
+        media.initiator.search !== "" ||
+        media.initiator.hash !== "" ||
+        meta.url === undefined ||
+        meta.url.origin !== media.initiator.origin)
+        ? media.initiator.href
+        : meta.url?.href;
     const ruleIds = await this.headerReplay.apply(plan, {
       ...(meta.tab_id !== undefined ? { tabId: meta.tab_id } : {}),
       ...(media.initiator !== undefined ? { initiator: media.initiator.origin } : {}),
+      ...(pageUrl !== undefined ? { pageUrl } : {}),
     });
     let failure: string | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -1879,13 +1899,42 @@ export class MediaDownloaderService {
         ? entry.download_args.headers_origin
         : entry.download_args.url.origin;
     if (!isSafeManifestChildUrl(url, captureOrigin)) return undefined;
-    const response = await this.askPageFrame(entry, {
-      msg: {
-        name: RELAY_MESSAGES.MediaBytesRequest,
-        data: { url: url.href },
-      },
-      channel: Channel.FromServiceToInjected,
-    });
+    // The page carries the cookie and referer context that the worker lacks, but a credentialed
+    // fetch cannot read a wildcard-CORS media response. Allow only this URL to be read back by its
+    // originating page for the duration of the request.
+    const pageOrigin = entry.media.initiator?.origin ?? entry.meta.url?.origin;
+    let corsRuleId =
+      pageOrigin !== undefined && /^https?:\/\//u.test(pageOrigin)
+        ? Math.ceil(Math.random() * 1e8)
+        : undefined;
+    if (corsRuleId !== undefined && pageOrigin !== undefined) {
+      try {
+        await this.gateway.network.updateSessionRules({
+          addRules: [
+            buildCorsResponseRule({ id: corsRuleId, exactUrl: url.href, origin: pageOrigin }),
+          ],
+        });
+      } catch (error) {
+        corsRuleId = undefined;
+        console.warn("[media-downloader] page-context CORS rule failed:", error);
+      }
+    }
+    let response: unknown;
+    try {
+      response = await this.askPageFrame(entry, {
+        msg: {
+          name: RELAY_MESSAGES.MediaBytesRequest,
+          data: { url: url.href },
+        },
+        channel: Channel.FromServiceToInjected,
+      });
+    } finally {
+      if (corsRuleId !== undefined) {
+        await this.gateway.network
+          .updateSessionRules({ removeRuleIds: [corsRuleId] })
+          .catch(() => undefined);
+      }
+    }
     if (
       response !== null &&
       typeof response === "object" &&
@@ -1893,6 +1942,16 @@ export class MediaDownloaderService {
       typeof (response as { base64?: unknown }).base64 === "string"
     ) {
       return (response as { base64: string }).base64;
+    }
+    if (
+      response !== null &&
+      typeof response === "object" &&
+      typeof (response as { error?: unknown }).error === "string"
+    ) {
+      console.warn(
+        "[media-downloader] page-context segment fetch failed:",
+        (response as { error: string }).error,
+      );
     }
     return undefined;
   }

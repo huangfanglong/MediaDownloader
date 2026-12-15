@@ -1,6 +1,6 @@
 import type { DownloadPlan } from "../core/types.js";
 import type { HeaderPair } from "../discovery/engine.js";
-import { buildDnrRule, sanitizeReplayHeaders } from "../transfer/fetch.js";
+import { buildDnrRule, sanitizeReplayHeaders, type DnrRule } from "../transfer/fetch.js";
 import { MAX_CAPTURED_HEADER_LENGTH, MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
 import type { NetworkGateway } from "./gateways.js";
 
@@ -23,6 +23,50 @@ interface CapturedHeaders {
   tabId?: number;
   frameId?: number;
   initiator?: string;
+}
+
+const PAGE_CONTEXT_HEADERS = ["referer", "origin", "sec-fetch-site"] as const;
+
+/** Hostnames that share the same site (the last two labels, a deliberately small approximation). */
+function sameSite(first: string, second: string): boolean {
+  const a = first.toLowerCase().split(".");
+  const b = second.toLowerCase().split(".");
+  return a.length >= 2 && b.length >= 2 && a.at(-1) === b.at(-1) && a.at(-2) === b.at(-2);
+}
+
+/**
+ * Browser-managed request headers a page's own fetch would carry. A worker request has no page
+ * as its initiator, so a bot-protection layer that checks the page context sees "Sec-Fetch-Site:
+ * none" and no Referer/Origin, even though every player request carries them. Mirror the browser's
+ * default referrer policy so the download request looks like the request the page already makes.
+ */
+function pageContextHeaders(target: URL, pageUrl: string | undefined): Headers {
+  const headers = new Headers();
+  if (pageUrl === undefined) return headers;
+  let page: URL;
+  try {
+    page = new URL(pageUrl);
+  } catch {
+    return headers;
+  }
+  if (page.protocol !== "http:" && page.protocol !== "https:") return headers;
+  const referer =
+    page.origin === target.origin
+      ? `${page.origin}${page.pathname}${page.search}`
+      : page.protocol === "https:" && target.protocol === "http:"
+        ? undefined
+        : `${page.origin}/`;
+  if (referer !== undefined) headers.set("referer", referer);
+  if (page.origin !== target.origin) headers.set("origin", page.origin);
+  headers.set(
+    "sec-fetch-site",
+    page.origin === target.origin
+      ? "same-origin"
+      : sameSite(page.hostname, target.hostname)
+        ? "same-site"
+        : "cross-site",
+  );
+  return sanitizeReplayHeaders(headers);
 }
 
 /**
@@ -117,7 +161,10 @@ export class HeaderReplay {
     if (this.capturedHeaders.size > HEADER_REPLAY_CAP) this.prune(now);
   }
 
-  async apply(plan: DownloadPlan, context: { tabId?: number; initiator?: string } = {}): Promise<number[]> {
+  async apply(
+    plan: DownloadPlan,
+    context: { tabId?: number; initiator?: string; pageUrl?: string } = {},
+  ): Promise<number[]> {
     // Signed googlevideo URLs authorise themselves. Replaying page context can make them fail.
     if (plan.is_youtube && /(^|\.)googlevideo\.com$/iu.test(plan.url.hostname)) return [];
     const merged = sanitizeReplayHeaders(plan.headers);
@@ -150,33 +197,79 @@ export class HeaderReplay {
     if (hadCookie) {
       console.info("[media-downloader] skipped Cookie DNR replay (worker requests cannot be tab-scoped)");
     }
-    const replayedHeaderCount = [...merged.keys()].length;
-    if (replayedHeaderCount === 0) return [];
-    if (this.activeRuleIds.size >= MAX_ACTIVE_DNR_RULES) {
+    const replayedNames = new Set(merged.keys());
+
+    // Page-context headers must be replayed on every request for the media host, not only on the
+    // manifest URL: segments are fetched later by the worker and are rejected by the same gate.
+    const contexts: Array<{ origin: string; headers: Headers }> = [];
+    const capturedContext = new Map<string, string>();
+    for (const name of PAGE_CONTEXT_HEADERS) {
+      const value = merged.get(name);
+      if (value !== null) capturedContext.set(name, value);
+    }
+    const pageTargets = [plan.url, ...(plan.url_audio === undefined ? [] : [plan.url_audio])];
+    for (const target of pageTargets) {
+      const contextHeaders = pageContextHeaders(target, context.pageUrl);
+      if (contextHeaders.keys().next().done === true) continue;
+      // A captured request header is the most faithful value; the synthesized one is the fallback.
+      for (const [name, value] of capturedContext) contextHeaders.set(name, value);
+      for (const name of contextHeaders.keys()) replayedNames.add(name);
+      if (!contexts.some((entry) => entry.origin === target.origin)) {
+        contexts.push({ origin: target.origin, headers: contextHeaders });
+      }
+    }
+    if (contexts.length > 0) {
+      for (const name of PAGE_CONTEXT_HEADERS) merged.delete(name);
+    }
+
+    const rules: DnrRule[] = [];
+    if (merged.keys().next().done !== true) {
+      const rule = buildDnrRule({
+        id: this.newRuleId(rules),
+        exactUrl: `${plan.url.origin}${plan.url.pathname}${plan.url.search}`,
+        headers: merged,
+      });
+      rules.push(rule);
+    }
+    for (const entry of contexts) {
+      rules.push(
+        buildDnrRule({
+          id: this.newRuleId(rules),
+          origin: entry.origin,
+          headers: entry.headers,
+        }),
+      );
+    }
+
+    const replayedHeaderCount = replayedNames.size;
+    if (rules.length === 0) return [];
+    if (this.activeRuleIds.size + rules.length > MAX_ACTIVE_DNR_RULES) {
       console.warn("[media-downloader] DNR rule budget exhausted; skipping header replay");
       return [];
     }
-    const rule = buildDnrRule({
-      id: Math.ceil(Math.random() * 1e8),
-      exactUrl: `${plan.url.origin}${plan.url.pathname}${plan.url.search}`,
-      headers: merged,
-    });
     try {
-      await this.network.updateSessionRules({ addRules: [rule] });
-      this.activeRuleIds.add(rule.id);
+      await this.network.updateSessionRules({ addRules: rules });
+      for (const rule of rules) this.activeRuleIds.add(rule.id);
       console.info(
         "[media-downloader] replayed",
         replayedHeaderCount,
-        "captured headers for",
+        "request headers for",
         plan.url.hostname,
         "[",
-        [...merged.keys()].join(","),
+        [...replayedNames].join(","),
         "]",
       );
-      return [rule.id];
+      return rules.map((rule) => rule.id);
     } catch (error) {
       console.warn("[media-downloader] header replay failed", error);
       return [];
+    }
+  }
+
+  private newRuleId(existing: Array<{ id: number }>): number {
+    for (;;) {
+      const id = Math.ceil(Math.random() * 1e8);
+      if (!this.activeRuleIds.has(id) && !existing.some((rule) => rule.id === id)) return id;
     }
   }
 

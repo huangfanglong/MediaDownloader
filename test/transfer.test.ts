@@ -26,6 +26,7 @@ import {
   FORBIDDEN_HEADERS,
   SAFE_HEADERS,
   buildDnrRule,
+  buildCorsResponseRule,
   escapeDnrRegex,
   fetchBytes,
   headersForJsFetch,
@@ -1046,5 +1047,33 @@ describe("exact DNR replay filters (P1 hardening)", () => {
     expect(escapeDnrRegex("a.b*c?d^e$f(g)h[i]j{k}|l\\m")).toBe(
       "a\\.b\\*c\\?d\\^e\\$f\\(g\\)h\\[i\\]j\\{k\\}\\|l\\\\m",
     );
+  });
+
+  it("scopes a page-context rule to the media origin", () => {
+    const rule = buildDnrRule({
+      id: 10,
+      origin: "https://v4.tulipvid.net",
+      headers: new Headers([["referer", "https://site.test/"]]),
+    });
+    expect(rule.condition).toEqual({
+      regexFilter: "^https://v4\\.tulipvid\\.net(?:/|$)",
+      resourceTypes: ["xmlhttprequest"],
+    });
+  });
+
+  it("builds an exact-URL response rule that lets the originating page read the segment", () => {
+    const rule = buildCorsResponseRule({
+      id: 11,
+      exactUrl: "https://cdn.test/seg.ts?token=a&b=*",
+      origin: "https://site.test",
+    });
+    expect(rule.condition).toEqual({
+      regexFilter: "^https://cdn\\.test/seg\\.ts\\?token=a&b=\\*$",
+      resourceTypes: ["xmlhttprequest"],
+    });
+    expect(rule.action.responseHeaders).toEqual([
+      { operation: "set", header: "access-control-allow-origin", value: "https://site.test" },
+      { operation: "set", header: "access-control-allow-credentials", value: "true" },
+    ]);
   });
 });

@@ -54,9 +54,16 @@ import { declaredSize, fetchRanged, isRangeBoundCdn } from "../transfer/ranged.j
 import { endingReasonToMessage } from "../transfer/save.js";
 import { muxFragmentedMp4ToSink } from "../transfer/mux-fmp4.js";
 import { normalizeMediaOutputExtension } from "../transfer/sniff.js";
-import { DEFAULT_SEGMENT_CONCURRENCY, sleepWithAbort, withSegmentRetry, withManifestRetry } from "../transfer/retry.js";
+import {
+  DEFAULT_SEGMENT_CONCURRENCY,
+  abortedError,
+  sleepWithAbort,
+  withSegmentRetry,
+  withManifestRetry,
+} from "../transfer/retry.js";
 import { isSafeManifestChildUrl, isSafeSegmentUrl } from "../transfer/url-safety.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import { fetchAdapter } from "./fetch-adapter.js";
 import {
   createStagedFile,
   openOpfsRoot,
@@ -90,6 +97,8 @@ export interface DownloadWorkerDeps {
   ffmpeg?: FfmpegRunnerLike;
   /** In-memory body ceilings; production uses the defaults, tests may shrink them. */
   limits?: Partial<TransferLimits>;
+  /** First rate-limit pause; production uses 1s, tests may shorten it. */
+  rateLimitBaseDelayMs?: number;
 }
 
 interface ActiveDownload {
@@ -1476,6 +1485,8 @@ export class DownloadWorker {
       0,
     );
     let fetchedDurationS = 0;
+    let pageSegmentFallbacks = 0;
+    let segmentFailureLogs = 0;
     let nextWrite = 0;
     /** Bytes of completed segments waiting for the ordered write head. */
     let retainedBytes = 0;
@@ -1555,6 +1566,95 @@ export class DownloadWorker {
       });
     };
 
+    // Slow segment requests only after the server explicitly says it is rate limiting. A 403 before
+    // any 429 is an authorization rejection (for example a missing bot-protection cookie or page
+    // request context); after a 429 the host also uses 403 for some of the rejected requests, so
+    // those must be retried instead of skipped.
+    let nextRequestAt = 0;
+    let requestSpacingMs = 0;
+    let rateLimitHits = 0;
+    let consecutiveSegmentSuccesses = 0;
+    let activeSegmentRequests = 0;
+    let maxActiveSegmentRequests = concurrency;
+    const segmentWaiters: Array<() => void> = [];
+    const rateLimitBaseDelayMs = this.deps.rateLimitBaseDelayMs ?? 1000;
+    const MAX_RATE_LIMIT_HITS = 8;
+    const MAX_RATE_LIMIT_PAUSE_MS = 60_000;
+    const MAX_RETRY_AFTER_MS = 5 * 60_000;
+    const isRateLimitFailure = (error: {
+      kind: string;
+      status?: number;
+      retryAfterMs?: number;
+    }): boolean =>
+      error.kind === "http" &&
+      (error.status === 429 ||
+        (error.status === 403 && (rateLimitHits > 0 || error.retryAfterMs !== undefined)));
+    const wakeSegmentWaiters = (): void => {
+      for (const wake of segmentWaiters.splice(0)) wake();
+    };
+    const acquireSegmentSlot = async (): Promise<boolean> => {
+      while (!signal?.aborted && fatal === undefined) {
+        if (activeSegmentRequests < maxActiveSegmentRequests) {
+          activeSegmentRequests += 1;
+          return true;
+        }
+        await new Promise<void>((resolve) => {
+          const waiter = (): void => {
+            signal?.removeEventListener("abort", waiter);
+            resolve();
+          };
+          segmentWaiters.push(waiter);
+          signal?.addEventListener("abort", waiter, { once: true });
+        });
+      }
+      return false;
+    };
+    const releaseSegmentSlot = (): void => {
+      activeSegmentRequests -= 1;
+      wakeSegmentWaiters();
+    };
+    const waitForRequestSlot = async (): Promise<void> => {
+      while (!signal?.aborted) {
+        const now = Date.now();
+        const slot = Math.max(now, nextRequestAt);
+        if (slot <= now) {
+          nextRequestAt = now + requestSpacingMs;
+          return;
+        }
+        await sleepWithAbort(slot - now, signal);
+      }
+    };
+    const noteRateLimit = (retryAfterMs?: number): boolean => {
+      maxActiveSegmentRequests = 1;
+      const now = Date.now();
+      // Requests already in flight when the pause began report their rejection during the pause.
+      // They do not consume another retry or extend the cooldown; the scheduled retry handles them.
+      if (now < nextRequestAt) return true;
+      if (rateLimitHits >= MAX_RATE_LIMIT_HITS) return false;
+      rateLimitHits += 1;
+      requestSpacingMs =
+        requestSpacingMs === 0
+          ? rateLimitBaseDelayMs
+          : Math.min(2000, requestSpacingMs * 2);
+      const cooldown = Math.min(
+        MAX_RETRY_AFTER_MS,
+        Math.max(
+          retryAfterMs ?? 0,
+          Math.min(
+            MAX_RATE_LIMIT_PAUSE_MS,
+            rateLimitBaseDelayMs * 2 ** (rateLimitHits - 1),
+          ),
+        ),
+      );
+      nextRequestAt = Math.max(nextRequestAt, now + cooldown);
+      console.warn(
+        "[media-downloader] server rate limit reached; pausing segment downloads for",
+        cooldown,
+        "ms",
+      );
+      return true;
+    };
+
     const worker = async (): Promise<void> => {
       for (;;) {
         // Check for abort before fetching next segment
@@ -1577,23 +1677,98 @@ export class DownloadWorker {
             { headers: descriptor.requestHeaders, ...(descriptor.range ? { range: descriptor.range } : {}) },
             { signal, maxBytes: this.limits.maxSegmentBytes, redirect: "error" },
           );
+        const fetchSegmentPaced = async (): Promise<Awaited<ReturnType<typeof fetchSegment>>> => {
+          for (;;) {
+            if (!(await acquireSegmentSlot())) return err(abortedError());
+            try {
+              await waitForRequestSlot();
+              const result = await fetchSegment();
+              if (result.tag === "Ok") {
+                // A short streak of successes ends the rate-limit episode. Keep the slower pacing,
+                // but let a later episode retry from the start instead of exhausting a lifetime
+                // budget. One success can race with a still-rejected sibling, so require a streak.
+                consecutiveSegmentSuccesses += 1;
+                if (consecutiveSegmentSuccesses >= 3 && rateLimitHits > 0) {
+                  rateLimitHits = 0;
+                  console.info(
+                    "[media-downloader] server rate limit cleared; continuing segment downloads",
+                  );
+                }
+                return result;
+              }
+              if (
+                result.tag === "Err" &&
+                isRateLimitFailure(result.error) &&
+                noteRateLimit(result.error.retryAfterMs)
+              ) {
+                consecutiveSegmentSuccesses = 0;
+                continue;
+              }
+              return result;
+            } finally {
+              releaseSegmentSlot();
+            }
+          }
+        };
         let response = await (async () => {
-          const first = await fetchSegment();
+          const first = await fetchSegmentPaced();
           if (
             first.tag === "Err" &&
-            first.error.kind === "http" &&
-            (first.error.status === 401 || first.error.status === 403 || first.error.status === 416)
+            (first.error.kind === "aborted" || signal?.aborted || fatal !== undefined)
+          ) {
+            return first;
+          }
+          if (first.tag === "Err" && segmentFailureLogs < 3) {
+            segmentFailureLogs += 1;
+            console.warn(
+              "[media-downloader] segment",
+              index + 1,
+              "request failed:",
+              first.error.kind,
+              first.error.kind === "http" && first.error.status !== undefined
+                ? `HTTP ${first.error.status}`
+                : "",
+              describeSegmentTarget(descriptor.url),
+            );
+          }
+          if (first.tag === "Err" && isRateLimitFailure(first.error)) return first;
+          if (
+            first.tag === "Err" &&
+            first.error.kind !== "aborted" &&
+            first.error.kind !== "too_large" &&
+            (first.error.kind !== "http" ||
+              first.error.status === 401 ||
+              first.error.status === 403 ||
+              first.error.status === 416)
           ) {
             const viaPage = await this.requestPageBytes(plan.download_id, descriptor.url, signal);
             if (viaPage !== undefined) {
+              pageSegmentFallbacks += 1;
+              if (pageSegmentFallbacks === 1) {
+                console.info(
+                  "[media-downloader] fetching blocked media segments through the page context",
+                );
+              }
               return ok({ bytes: decodeBase64(viaPage), status: 200 });
             }
           }
           if (first.tag === "Ok") return first;
           if (first.error.kind === "aborted" || first.error.kind === "too_large") return first;
-          return withSegmentRetry(fetchSegment, signal);
+          return withSegmentRetry(fetchSegmentPaced, signal);
         })();
+        if (
+          response.tag === "Err" &&
+          (response.error.kind === "aborted" || signal?.aborted || fatal !== undefined)
+        ) {
+          return;
+        }
         if (response.tag === "Err") {
+          if (isRateLimitFailure(response.error)) {
+            fatal =
+              `Server rate limit reached (HTTP ${response.error.status ?? "?"}); ` +
+              "try again later";
+            throw new Error(fatal);
+          }
           // An over-ceiling body is not a transient failure and must not be skipped like one: the
           // saved file would be missing a segment while still reported as complete. Stop instead.
           if (response.error.kind === "too_large") {
@@ -1616,6 +1791,21 @@ export class DownloadWorker {
             fatal = failure.error.message ?? "segment failure";
             throw new Error(fatal);
           }
+          const status =
+            response.error.kind === "http" && response.error.status !== undefined
+              ? ` (HTTP ${response.error.status})`
+              : "";
+          console.warn(
+            "[media-downloader] segment",
+            index + 1,
+            "of",
+            annotatedDescriptors.length,
+            "failed; skipping:",
+            response.error.kind,
+            status,
+            response.error.message ?? "",
+            describeSegmentTarget(descriptor.url),
+          );
           chunks[index] = null;
           if (staged !== undefined) await queueFlush();
           reportSegmentProgress();
@@ -1886,6 +2076,26 @@ function decodeBase64(value: string): Uint8Array {
   return bytes;
 }
 
+/** Loggable URL shape without signed query values: host, query names, and obvious expiry. */
+function describeSegmentTarget(raw: string, now = Date.now()): string {
+  try {
+    const url = new URL(raw);
+    const names = [...url.searchParams.keys()].slice(0, 8);
+    const expiry: string[] = [];
+    for (const [name, value] of url.searchParams) {
+      if (!/exp(?:ire|ires|iry|ires_at|iration)?|valid_until|deadline/iu.test(name)) continue;
+      if (!/^\d{9,13}$/u.test(value)) continue;
+      const millis = value.length > 10 ? Number(value) : Number(value) * 1000;
+      expiry.push(`${name}=${Math.round((millis - now) / 1000)}s`);
+    }
+    return `${url.hostname}${names.length > 0 ? ` params=[${names.join(",")}]` : ""}${
+      expiry.length > 0 ? ` (${expiry.join(",")})` : ""
+    }`;
+  } catch {
+    return "invalid-url";
+  }
+}
+
 /** Boot the worker in its real environment. Kept as a named function so the module has no
  * import-time side effects during tests. The ffmpeg runner is constructed here with its log
  * stream forwarded into the worker's progress reporting (see `onFfmpegLog`). */
@@ -1899,7 +2109,7 @@ export function bootDownloadWorker(
     new FfmpegRunner(defaultVendorBase(), (line) => worker.onFfmpegLog(line));
   const worker = new DownloadWorker({
     channel,
-    fetchImpl: (input, init) => fetch(input, init as RequestInit) as never,
+    fetchImpl: fetchAdapter,
     openRoot,
     ffmpeg: runner,
   });

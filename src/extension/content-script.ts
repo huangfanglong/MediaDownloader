@@ -486,11 +486,19 @@ async function fetchPageResource(href: string, signal: AbortSignal): Promise<Res
   });
   if (first.ok || (first.status !== 401 && first.status !== 403)) return first;
   await first.body?.cancel?.().catch(() => undefined);
-  return fetch(href, {
-    credentials: "include",
-    cache: "no-store",
-    signal,
-  });
+  try {
+    return await fetch(href, {
+      credentials: "include",
+      cache: "no-store",
+      signal,
+    });
+  } catch (error) {
+    // The anonymous response was readable, but the credentialed retry was blocked by CORS (a
+    // wildcard Access-Control-Allow-Origin cannot be used with cookies). Return the original
+    // rejection so callers report HTTP 401/403 instead of the opaque "Failed to fetch".
+    if (signal.aborted) throw error;
+    return first;
+  }
 }
 
 /** Fetch a manifest text with the page's own credentials and CORS allowances. */

@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 describe("CDN header replay (live YouTube 403 regression)", () => {
-  it("replays non-credential Referer through an exact session DNR rule and never replays Cookie", async () => {
+  it("replays non-credential Referer through an origin-scoped session DNR rule and never replays Cookie", async () => {
     const mediaUrl = "https://cdn.test/videoplayback?id=abc&itag=18";
     const entries = fetchMapFor({ [mediaUrl]: "x".repeat(1200) });
     const gateway = createFakeGateway("https://site.test/watch", entries);
@@ -84,7 +84,9 @@ describe("CDN header replay (live YouTube 403 regression)", () => {
     );
     expect(replayed["cookie"]).toBeUndefined();
     expect(replayed["referer"]).toContain("youtube.com");
-    expect(rule.condition.regexFilter).toBe("^https://cdn\\.test/videoplayback\\?id=abc&itag=18$");
+    // The rule covers every request for the media host, including later segments; its values are
+    // page context (Referer/Origin/Sec-Fetch-Site), never credentials.
+    expect(rule.condition.regexFilter).toBe("^https://cdn\\.test(?:/|$)");
     expect(rule.condition.urlFilter).toBeUndefined();
     expect(gateway.dnrRemovals).toHaveLength(1);
     expect(gateway.downloadRequestsLog).toHaveLength(1);

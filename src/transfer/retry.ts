@@ -32,12 +32,19 @@ export interface RetryError {
   kind: RetryErrorKind;
   /** HTTP status when `kind === "http"`. */
   status?: number;
+  /** Parsed `Retry-After` delay for rate-limited responses, when present. */
+  retryAfterMs?: number;
   message?: string;
 }
 
-export const httpError = (status: number, message?: string): RetryError => ({
+export const httpError = (
+  status: number,
+  message?: string,
+  retryAfterMs?: number,
+): RetryError => ({
   kind: "http",
   status,
+  ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
   message,
 });
 

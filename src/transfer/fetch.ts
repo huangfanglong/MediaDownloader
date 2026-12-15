@@ -219,7 +219,50 @@ export interface BuildDnrRuleInput {
   dir?: string;
   /** Preferred: exact request URL, escaped into a DNR regexFilter (no wildcard injection). */
   exactUrl?: string;
+  /** Origin-wide scope for one media host, e.g. every manifest and segment on that host. */
+  origin?: string;
   headers: HeaderSource;
+}
+
+export interface CorsResponseRule {
+  id: number;
+  priority: 1;
+  action: {
+    type: "modifyHeaders";
+    responseHeaders: Array<{ operation: "set"; header: string; value: string }>;
+  };
+  condition: { regexFilter: string; resourceTypes: ["xmlhttprequest"] };
+}
+
+/**
+ * Let the originating page read one otherwise-CORS-opaque response.
+ *
+ * The page fetch is the last resort for hosts that reject the worker request, but public CDNs often
+ * answer with `Access-Control-Allow-Origin: *`, which a credentialed fetch cannot use. The page is
+ * already allowed to fetch the URL with its own cookies; only the browser's read-back check needs
+ * the exact origin and credentials allowance. Scope the change to one URL so it cannot affect any
+ * other response.
+ */
+export function buildCorsResponseRule(input: {
+  id: number;
+  exactUrl: string;
+  origin: string;
+}): CorsResponseRule {
+  return {
+    id: input.id,
+    priority: 1,
+    action: {
+      type: "modifyHeaders",
+      responseHeaders: [
+        { operation: "set", header: "access-control-allow-origin", value: input.origin },
+        { operation: "set", header: "access-control-allow-credentials", value: "true" },
+      ],
+    },
+    condition: {
+      regexFilter: `^${escapeDnrRegex(input.exactUrl)}$`,
+      resourceTypes: ["xmlhttprequest"],
+    },
+  };
 }
 
 /**
@@ -253,6 +296,8 @@ export function buildDnrRule(input: BuildDnrRuleInput): DnrRule {
   const condition: DnrRule["condition"] =
     input.exactUrl !== undefined
       ? { regexFilter: `^${escapeDnrRegex(input.exactUrl)}$`, resourceTypes }
+      : input.origin !== undefined
+        ? { regexFilter: `^${escapeDnrRegex(input.origin)}(?:/|$)`, resourceTypes }
       : { urlFilter: urlFilterFor(input.dir ?? ""), resourceTypes };
   return {
     id: input.id,
@@ -284,6 +329,8 @@ export interface FetchInitLike {
   headers?: Headers;
   signal?: AbortSignal;
   cache?: RequestCache;
+  /** Cookie mode; extension hosts rely on cookie-backed sessions for protected media. */
+  credentials?: RequestCredentials;
   /** Redirect handling; automatic callers pass `"error"` so a request cannot leave the gated URL. */
   redirect?: RequestRedirect;
   /** Value for the `Range` request header, e.g. `bytes=0-1023` (E16, `Ft`). */
@@ -423,6 +470,7 @@ async function fetchBytesAttempt(
   if (headers !== undefined) requestInit.headers = headers;
   if (signal !== undefined) requestInit.signal = signal;
   if (init.cache !== undefined) requestInit.cache = init.cache;
+  if (init.credentials !== undefined) requestInit.credentials = init.credentials;
   const redirect = init.redirect ?? options.redirect;
   if (redirect !== undefined) requestInit.redirect = redirect;
 
@@ -436,8 +484,10 @@ async function fetchBytesAttempt(
     );
   }
 
-  if (response.status >= 400 && response.status <= 599)
-    return err(httpError(response.status));
+  if (response.status >= 400 && response.status <= 599) {
+    const retryAfter = response.headers?.get?.("retry-after") ?? null;
+    return err(httpError(response.status, undefined, parseRetryAfterMs(retryAfter)));
+  }
   if (!response.ok)
     return err(otherError(`Unkown failure - status ${response.status}`));
   if (response.body === null) return err(otherError("No body"));
@@ -504,4 +554,21 @@ function concatenateBytes(
     offset += chunk.length;
   }
   return output;
+}
+
+/** Parse `Retry-After` as delta-seconds or an HTTP date; ignore implausible values. */
+export function parseRetryAfterMs(value: string | null, now = Date.now()): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "") return undefined;
+  if (/^\d+$/u.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    return Number.isFinite(seconds) && seconds >= 0 && seconds <= 3600
+      ? seconds * 1000
+      : undefined;
+  }
+  const date = Date.parse(trimmed);
+  if (!Number.isFinite(date)) return undefined;
+  const delay = date - now;
+  return delay > 0 && delay <= 3_600_000 ? delay : undefined;
 }

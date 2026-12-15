@@ -122,4 +122,50 @@ describe("header replay cache maintenance", () => {
     });
     expect(referers).toEqual(["https://tab7.test/", "https://tab8.test/"]);
   });
+
+  it("replays the originating page's request context for every request on the media host", async () => {
+    ruleCalls.length = 0;
+    const replay = new HeaderReplay(fakeNetwork(), () => 0);
+    const ruleIds = await replay.apply(plan("https://v4.tulipvid.net/video.m3u8"), {
+      pageUrl: "https://site.test/watch",
+    });
+    expect(ruleIds).toHaveLength(1);
+    const rule = (ruleCalls[0] as {
+      addRules: Array<{
+        condition: unknown;
+        action: { requestHeaders: Array<{ header: string; value: string }> };
+      }>;
+    }).addRules[0];
+    expect(rule?.condition).toEqual({
+      regexFilter: "^https://v4\\.tulipvid\\.net(?:/|$)",
+      resourceTypes: ["xmlhttprequest"],
+    });
+    const headers = Object.fromEntries(
+      (rule?.action.requestHeaders ?? []).map((header) => [header.header, header.value]),
+    );
+    expect(headers).toMatchObject({
+      referer: "https://site.test/",
+      origin: "https://site.test",
+      "sec-fetch-site": "cross-site",
+    });
+  });
+
+  it("mirrors same-origin page requests without inventing an Origin header", async () => {
+    ruleCalls.length = 0;
+    const replay = new HeaderReplay(fakeNetwork(), () => 0);
+    await replay.apply(plan("https://v4.tulipvid.net/video.m3u8"), {
+      pageUrl: "https://v4.tulipvid.net/watch",
+    });
+    const rule = (ruleCalls[0] as {
+      addRules: Array<{ action: { requestHeaders: Array<{ header: string; value: string }> } }>;
+    }).addRules[0];
+    const headers = Object.fromEntries(
+      (rule?.action.requestHeaders ?? []).map((header) => [header.header, header.value]),
+    );
+    expect(headers).toMatchObject({
+      referer: "https://v4.tulipvid.net/watch",
+      "sec-fetch-site": "same-origin",
+    });
+    expect(headers).not.toHaveProperty("origin");
+  });
 });
