@@ -182,4 +182,61 @@ describe("HLS segment rate limits", () => {
     expect(outcome.tag).toBe("Ok");
     expect(seg1Calls).toBe(2);
   });
+
+  it("raises concurrency again after the rate limit clears", async () => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:rate-limit-ramp");
+    const segments = Array.from({ length: 20 }, (_, index) => `seg${index + 1}.ts`);
+    const playlist =
+      "#EXTM3U\n" + segments.map((name) => `#EXTINF:2,\n${name}\n`).join("") + "#EXT-X-ENDLIST\n";
+    let active = 0;
+    let maxActiveAfterLimit = 0;
+    let rateLimited = false;
+    let seg1Calls = 0;
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith(".m3u8")) {
+        return bytesResponse(new TextEncoder().encode(playlist));
+      }
+      active += 1;
+      if (rateLimited) maxActiveAfterLimit = Math.max(maxActiveAfterLimit, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        if (url.endsWith("seg1.ts")) {
+          seg1Calls += 1;
+          if (seg1Calls === 1) {
+            rateLimited = true;
+            return { status: 429, ok: false, body: null };
+          }
+        }
+        return bytesResponse(new Uint8Array(1200).fill(7));
+      } finally {
+        active -= 1;
+      }
+    };
+    const worker = new DownloadWorker({
+      channel: new FakeChannelHub().endpoint("worker"),
+      fetchImpl,
+      openRoot: async () => createFakeOpfs().root,
+      rateLimitBaseDelayMs: 1,
+    });
+    const plan: DownloadPlan = {
+      download_id: "download_rate_limit_ramp",
+      headers: new Headers(),
+      good_basename: "clip",
+      subdir: "",
+      save_as: false,
+      will_use_jsfetch: false,
+      strategy: "m3u8_audio_video_one_source",
+      url: new URL("https://cdn.test/playlist.m3u8"),
+      carry_get_params: false,
+      extension: "m2ts",
+      muxer: "mp4",
+      is_youtube: false,
+      throttle: false,
+      cache: "default",
+    };
+    const outcome = await worker.runPlan(plan);
+    await flush();
+    expect(outcome.tag).toBe("Ok");
+    expect(maxActiveAfterLimit).toBe(4);
+  });
 });

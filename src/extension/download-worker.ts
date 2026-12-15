@@ -1576,11 +1576,13 @@ export class DownloadWorker {
     let consecutiveSegmentSuccesses = 0;
     let activeSegmentRequests = 0;
     let maxActiveSegmentRequests = concurrency;
+    let recoveringFromRateLimit = false;
     const segmentWaiters: Array<() => void> = [];
     const rateLimitBaseDelayMs = this.deps.rateLimitBaseDelayMs ?? 1000;
     const MAX_RATE_LIMIT_HITS = 8;
     const MAX_RATE_LIMIT_PAUSE_MS = 60_000;
     const MAX_RETRY_AFTER_MS = 5 * 60_000;
+    const RATE_LIMIT_RECOVERY_STREAK = 3;
     const isRateLimitFailure = (error: {
       kind: string;
       status?: number;
@@ -1626,6 +1628,7 @@ export class DownloadWorker {
     };
     const noteRateLimit = (retryAfterMs?: number): boolean => {
       maxActiveSegmentRequests = 1;
+      recoveringFromRateLimit = true;
       const now = Date.now();
       // Requests already in flight when the pause began report their rejection during the pause.
       // They do not consume another retry or extend the cooldown; the scheduled retry handles them.
@@ -1684,15 +1687,34 @@ export class DownloadWorker {
               await waitForRequestSlot();
               const result = await fetchSegment();
               if (result.tag === "Ok") {
-                // A short streak of successes ends the rate-limit episode. Keep the slower pacing,
-                // but let a later episode retry from the start instead of exhausting a lifetime
-                // budget. One success can race with a still-rejected sibling, so require a streak.
-                consecutiveSegmentSuccesses += 1;
-                if (consecutiveSegmentSuccesses >= 3 && rateLimitHits > 0) {
-                  rateLimitHits = 0;
-                  console.info(
-                    "[media-downloader] server rate limit cleared; continuing segment downloads",
-                  );
+                // One success can race with a still-rejected sibling, so wait for a short streak.
+                // Then raise concurrency one step at a time and close the gap; a fresh 429 drops
+                // straight back to one request and pauses again.
+                if (recoveringFromRateLimit) {
+                  consecutiveSegmentSuccesses += 1;
+                  if (consecutiveSegmentSuccesses >= RATE_LIMIT_RECOVERY_STREAK) {
+                    consecutiveSegmentSuccesses = 0;
+                    const wasThrottledToOne = maxActiveSegmentRequests === 1;
+                    maxActiveSegmentRequests = Math.min(
+                      concurrency,
+                      maxActiveSegmentRequests + 1,
+                    );
+                    requestSpacingMs =
+                      maxActiveSegmentRequests >= concurrency
+                        ? 0
+                        : Math.max(0, Math.floor(requestSpacingMs / 2));
+                    if (wasThrottledToOne && maxActiveSegmentRequests > 1) {
+                      console.info(
+                        "[media-downloader] server rate limit cleared; restoring segment concurrency",
+                      );
+                    }
+                    if (maxActiveSegmentRequests >= concurrency) {
+                      requestSpacingMs = 0;
+                      rateLimitHits = 0;
+                      recoveringFromRateLimit = false;
+                      console.info("[media-downloader] segment download speed restored");
+                    }
+                  }
                 }
                 return result;
               }
