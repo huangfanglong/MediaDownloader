@@ -272,7 +272,9 @@ export type IncompleteReason =
   /** Some segments stayed unavailable after every retry and were left out. */
   | { kind: "missing_segments"; missing: number; total: number; seconds?: number }
   /** A live stream: only the window it listed at that moment was saved. */
-  | { kind: "live_window"; seconds?: number };
+  | { kind: "live_window"; seconds?: number }
+  /** The chosen format could not store the subtitles or attachments of the source. */
+  | { kind: "dropped_streams" };
 
 /** Output of one transfer, as returned by the worker to the service worker. */
 export interface TransferOutcome {

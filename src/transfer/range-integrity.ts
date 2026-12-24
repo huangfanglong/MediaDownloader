@@ -150,6 +150,9 @@ export function parseByteRange(range: string): { start: number; end: number } | 
  * A byte-range playlist addresses every segment inside one file, so a server (or a fallback
  * request) that ignores `Range` answers each segment with the complete file. Written as is, the
  * output repeats that file once per segment; the requested part has to be cut out of it instead.
+ *
+ * A segment is only accepted whole. A reply that consistently describes some other part (a shorter
+ * range, a file that ends too early) would leave a hole in a download that is reported as complete.
  */
 export function bytesForRange(
   range: string,
@@ -158,17 +161,21 @@ export function bytesForRange(
   const wanted = parseByteRange(range);
   if (wanted === undefined) return err(`unsupported byte range "${range}"`);
   const { start, end } = wanted;
+  const wantedLength = end - start + 1;
   if (response.status === 200) {
-    return response.body.byteLength > start
+    return response.body.byteLength > end
       ? ok(response.body.subarray(start, end + 1))
-      : err(`byte range ignored: a ${response.body.byteLength}-byte body cannot hold offset ${start}`);
+      : err(`byte range ignored: a ${response.body.byteLength}-byte body does not reach offset ${end}`);
   }
   const verdict = checkRangeResponse({
     requestedOffset: start,
-    requestedLength: end - start + 1,
+    requestedLength: wantedLength,
     status: response.status,
     bodyLength: response.body.byteLength,
     contentRange: response.contentRange ?? null,
   });
-  return verdict.tag === "Err" ? err(verdict.reason) : ok(response.body);
+  if (verdict.tag === "Err") return err(verdict.reason);
+  return response.body.byteLength === wantedLength
+    ? ok(response.body)
+    : err(`range response is ${response.body.byteLength} bytes for a ${wantedLength}-byte segment`);
 }

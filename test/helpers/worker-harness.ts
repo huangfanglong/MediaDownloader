@@ -5,11 +5,11 @@ import type { FfmpegJob, FfmpegRunnerLike } from "../../src/transfer/ffmpeg.js";
 import { FakeChannelHub } from "./service-harness.js";
 import { createFakeOpfs } from "./transfer-fakes.js";
 
-/** A complete response body with optional headers and final URL. */
+/** A complete response body with optional headers. */
 export function reply(
   status: number,
   body?: Uint8Array | string,
-  options: { headers?: Record<string, string>; url?: string } = {},
+  options: { headers?: Record<string, string> } = {},
 ): FetchResponseLike {
   const data = typeof body === "string" ? new TextEncoder().encode(body) : body;
   let sent = false;
@@ -17,7 +17,6 @@ export function reply(
     status,
     ok: status >= 200 && status < 300,
     headers: { get: (name) => options.headers?.[name.toLowerCase()] ?? null },
-    ...(options.url === undefined ? {} : { url: options.url }),
     body:
       data === undefined
         ? null
@@ -67,13 +66,19 @@ export function makeWorker(fetchImpl: FetchLike, deps: Partial<DownloadWorkerDep
 
 /** FFmpeg stand-in that records its jobs and writes a small output. */
 export function fakeFfmpeg(
-  options: { duration?: number; fail?: (job: FfmpegJob) => boolean; run?: (job: FfmpegJob) => Promise<void> } = {},
+  options: {
+    duration?: number;
+    /** The file has subtitles or attachments. */
+    extras?: boolean;
+    fail?: (job: FfmpegJob) => boolean;
+    run?: (job: FfmpegJob) => Promise<void>;
+  } = {},
 ): FfmpegRunnerLike & { jobs: FfmpegJob[] } {
   const jobs: FfmpegJob[] = [];
   return {
     jobs,
     run: async () => new Uint8Array(2000),
-    durationOf: async () => options.duration,
+    inspect: async () => ({ duration: options.duration, hasExtras: options.extras === true }),
     runToStaging: async (job, target) => {
       jobs.push(job);
       await options.run?.(job);

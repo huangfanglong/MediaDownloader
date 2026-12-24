@@ -7,10 +7,11 @@
  */
 import { BoundedCache } from "./bounded-cache.js";
 
+/** What the user chose for one media row; a control that was never touched has no entry. */
 export interface MediaSelection {
-  quality: string;
-  format: string;
-  source: string;
+  quality?: string;
+  format?: string;
+  source?: string;
 }
 
 /** How many per-media selections are remembered before the least recently used one is dropped. */
@@ -27,10 +28,12 @@ export class MediaSelections {
     return this.entries.get(hash);
   }
 
-  /** Merge one changed control into the media's stored choice. */
-  save(hash: string, patch: Partial<MediaSelection>): void {
-    const current = this.entries.get(hash);
-    this.entries.set(hash, { quality: "0", format: "", source: "", ...current, ...patch });
+  /**
+   * Merge one changed control into the media's stored choice. The others stay open: filling them in
+   * here once turned "MKV, please" into "MKV in the first quality", against the preferred one.
+   */
+  save(hash: string, patch: MediaSelection): void {
+    this.entries.set(hash, { ...this.entries.get(hash), ...patch });
   }
 
   get size(): number {

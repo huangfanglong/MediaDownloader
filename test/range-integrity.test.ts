@@ -3,13 +3,38 @@
  * requested. These are the pure rules every range loop uses before appending a body.
  */
 import { describe, expect, it } from "vitest";
-import { checkRangeResponse, parseContentRange } from "../src/transfer/range-integrity.js";
+import { bytesForRange, checkRangeResponse, parseContentRange } from "../src/transfer/range-integrity.js";
 
 const range = (contentRange: string) => ({
   requestedOffset: 0,
   requestedLength: 1024,
   status: 206,
   contentRange,
+});
+
+describe("bytesForRange", () => {
+  const body = (length: number): Uint8Array => new Uint8Array(length).map((_, index) => index % 251);
+
+  it("accepts exactly the requested part", () => {
+    const part = body(8000).slice(2000, 4000);
+    expect(bytesForRange("bytes=2000-3999", { status: 206, body: part, contentRange: "bytes 2000-3999/8000" })).toEqual({
+      tag: "Ok",
+      value: part,
+    });
+    expect(bytesForRange("bytes=2000-3999", { status: 200, body: body(8000) })).toEqual({ tag: "Ok", value: part });
+    // A file may end right after the requested part.
+    expect(bytesForRange("bytes=2000-3999", { status: 200, body: body(4000) }).tag).toBe("Ok");
+  });
+
+  it.each([
+    ["a shorter range than requested", 206, 1000, "bytes 0-999/8000"],
+    ["a longer range than requested", 206, 8000, "bytes 0-7999/8000"],
+    ["a short body without Content-Range", 206, 1000, null],
+    ["a file that ends inside the segment", 200, 1999, null],
+    ["an empty body", 200, 0, null],
+  ])("rejects %s", (_name, status, length, contentRange) => {
+    expect(bytesForRange("bytes=0-1999", { status, body: body(length), contentRange }).tag).toBe("Err");
+  });
 });
 
 describe("parseContentRange", () => {

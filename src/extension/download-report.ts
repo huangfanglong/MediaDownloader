@@ -26,6 +26,7 @@ function describe(reason: IncompleteReason): string {
     const length = reason.seconds === undefined ? "" : ` (${clockTime(reason.seconds)})`;
     return `only the part that was available${length}`;
   }
+  if (reason.kind === "dropped_streams") return "its subtitles or attachments do not fit into this format";
   const time = reason.seconds === undefined ? "" : `, about ${clockTime(reason.seconds)}`;
   return `${reason.missing} of ${reason.total} parts could not be downloaded${time}`;
 }

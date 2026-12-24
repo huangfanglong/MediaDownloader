@@ -115,13 +115,26 @@ describe("ffmpeg argument builders", () => {
 });
 
 describe("ffmpeg copy jobs", () => {
-  it("take the video and audio streams only, never the timed metadata of a live recording", () => {
+  const maps = (args: string[]): Array<string | undefined> =>
+    args.flatMap((arg, index) => (arg === "-map" ? [args[index + 1]] : []));
+
+  it("never take the timed metadata of a live recording", () => {
     // `-map 0` also selected the ID3 data stream many TS files have; MP4 and MKV refuse it.
-    for (const args of [remuxTsArgs("in.m2ts", "out.mp4"), convertArgs("in.m2ts", "out.mkv", "mkv", false)]) {
-      const maps = args.flatMap((arg, index) => (arg === "-map" ? [args[index + 1]] : []));
-      expect(maps).toEqual(["0:v?", "0:a?"]);
-      expect(args).toContain("copy");
-    }
+    expect(maps(remuxTsArgs("in.m2ts", "out.mp4"))).toEqual(["0:v?", "0:a?"]);
+    expect(maps(convertArgs("in.m2ts", "out.mkv", "mkv", false, "copy"))).toEqual(["0:v?", "0:a?", "0:s?", "0:t?"]);
+  });
+
+  it("take along what the container can hold", () => {
+    const subtitles = (container: "mp4" | "mkv" | "webm", extras: "copy" | "convert" | "drop"): unknown => {
+      const args = convertArgs("in", "out", container, false, extras);
+      return [maps(args).slice(2), args[args.indexOf("-c:s") + 1]];
+    };
+    expect(subtitles("mkv", "copy")).toEqual([["0:s?", "0:t?"], "copy"]);
+    expect(subtitles("mkv", "convert")).toEqual([["0:s?", "0:t?"], "srt"]);
+    expect(subtitles("webm", "copy")).toEqual([["0:s?"], "copy"]);
+    expect(subtitles("mp4", "convert")).toEqual([["0:s?"], "mov_text"]);
+    expect(maps(convertArgs("in", "out", "mp4", true, "convert"))).toEqual(["0:v:0?", "0:a:0?", "0:s?"]);
+    expect(maps(convertArgs("in", "out", "mkv", false, "drop"))).toEqual(["0:v?", "0:a?"]);
   });
 });
 

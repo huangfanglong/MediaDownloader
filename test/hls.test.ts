@@ -337,6 +337,10 @@ describe("playlists the original rejected or misjudged", () => {
     expect(live("#EXT-X-MEDIA-SEQUENCE:812\n")).toBe(true);
     expect(live("#EXT-X-MEDIA-SEQUENCE:812\n", "#EXT-X-ENDLIST\n")).toBe(false);
     expect(live("#EXT-X-MEDIA-SEQUENCE:0\n")).toBe(false);
+    // A recording that is still growing keeps its beginning.
+    expect(live("#EXT-X-PLAYLIST-TYPE:EVENT\n")).toBe(true);
+    expect(live("#EXT-X-PLAYLIST-TYPE:EVENT\n", "#EXT-X-ENDLIST\n")).toBe(false);
+    expect(live("#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:812\n")).toBe(false);
   });
 
   it("picks the closest height that is not above the wanted one", () => {

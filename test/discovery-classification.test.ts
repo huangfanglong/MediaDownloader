@@ -147,6 +147,10 @@ describe("directly served audio", () => {
     expect(named("audio/mpeg", "https://cdn.test/song.mp3")).toBe("mp3");
     expect(named("audio/mp4", "https://cdn.test/talk.mp4")).toBe("m4a");
     expect(named("video/mp4", "https://cdn.test/film.mp4")).toBeUndefined();
+    // The stated type decides; the name only picks among names of that container.
+    expect(named("audio/mpeg", "https://cdn.test/song.m4a")).toBe("mp3");
+    expect(named("audio/ogg", "https://cdn.test/talk.opus")).toBe("opus");
+    expect(named("audio/x-ms-wma", "https://cdn.test/old.wma")).toBe("wma");
   });
 });
 

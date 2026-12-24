@@ -178,8 +178,8 @@ describe("panel DOM boundary", () => {
     expect(button.textContent).toBe("Download");
     button.click();
     const running = [
-      { download_id: "d1", status: "downloading", media_hash: row.hash },
-      { download_id: "other", status: "downloading", media_hash: "media_hash_2" },
+      { download_id: "d1", status: "downloading", media_hash: row.hash, tab_id: 7 },
+      { download_id: "other", status: "downloading", media_hash: "media_hash_2", tab_id: 7 },
     ];
     deliver(panel, snapshot({ downloading: running }));
     expect(button.textContent).toBe("Cancel");

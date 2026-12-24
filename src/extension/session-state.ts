@@ -51,6 +51,13 @@ export function applyDownloadProgress(entry: DownloadingEntry, progress: Downloa
   entry.progress_sample_at = now;
 }
 
+/** Notices about a file that was saved, whether or not it is the whole media. */
+export const SAVED_NOTICES: ReadonlySet<NotificationRecord["type"]> = new Set([
+  "download_success",
+  "download_incomplete",
+  "download_live_part",
+]);
+
 export interface NotificationRecord {
   type:
     | "tos"

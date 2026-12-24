@@ -167,6 +167,52 @@ describe("panel rows and status", () => {
     expect(document.querySelector(".media-note")?.textContent).toBe("Live stream: saves a part");
   });
 
+  it.each([
+    ["format", ".media-quality:not(:first-of-type)", "mkv", { output_format: "mkv", source: "fmt" }],
+    ["source", ".media-source-select", "hls", { source: "hls" }],
+  ])("keeps the preferred quality when the user only changes the %s", async (_name, selector, value, sent) => {
+    const panel = await openPanel();
+    const offer = (label: string): void =>
+      panel.show({}, {
+        media: [{
+          ...row,
+          label,
+          variants: [{ index: 0, label: "4K" }, { index: 1, label: "1080p" }],
+          preferred_variant: 1,
+          sources: [{ value: "fmt", label: "FMT" }, { value: "hls", label: "HLS" }],
+        }],
+      });
+    offer("clip");
+    const control = document.querySelector<HTMLSelectElement>(selector) as HTMLSelectElement;
+    control.value = value;
+    control.dispatchEvent(new Event("change"));
+    // The page gets a new title, so the row is built again.
+    offer("clip, part 2");
+    expect(document.querySelector<HTMLSelectElement>("select.media-quality")?.value).toBe("1");
+    expect(document.querySelector<HTMLSelectElement>(selector)?.value).toBe(value);
+    panel.commands();
+    document.querySelector<HTMLButtonElement>("button.media-download")?.click();
+    expect(panel.commands()).toEqual([
+      [MSG.contentToService.DoDownload, { tab_id: 7, media_hash: "h", preferred_entry: 1, ...sent }],
+    ]);
+  });
+
+  it("does not offer to cancel what another tab is downloading", async () => {
+    const panel = await openPanel();
+    const download = (download_id: string, tab_id: number): unknown => ({ download_id, status: "downloading", media_hash: "h", tab_id });
+    const button = (): HTMLButtonElement => document.querySelector("button.media-download") as HTMLButtonElement;
+    panel.show({}, { media: [row], downloading: [download("elsewhere", 3)] });
+    expect([button().textContent, button().disabled]).toEqual(["Downloading", true]);
+    expect(button().title).toBe("clip is being downloaded in another tab");
+    panel.show({}, { media: [row], downloading: [download("elsewhere", 3), download("here", 7)] });
+    expect([button().textContent, button().disabled]).toEqual(["Cancel", false]);
+    panel.commands();
+    button().click();
+    expect(panel.commands()).toEqual([[MSG.contentToService.AbortDownload, { download_id: "here" }]]);
+    panel.show({}, { media: [row] });
+    expect([button().textContent, button().disabled, button().title]).toEqual(["Download", false, ""]);
+  });
+
   it("marks an incomplete file as such until it is dismissed", async () => {
     const panel = await openPanel();
     panel.show({}, { notifications: [{ type: "download_incomplete", message: "clip.mp4: 2 of 90 parts could not be downloaded" }] });

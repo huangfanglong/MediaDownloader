@@ -44,6 +44,8 @@ export interface PanelDownloadRow {
   status: string;
   /** Media row this transfer belongs to, when known. */
   media_hash?: string;
+  /** Tab it was started for. The same media can be open, and listed, in several tabs. */
+  tab_id?: number;
   percent?: number;
   fetched_bytes_count?: number;
   bitrate?: number;
@@ -93,6 +95,7 @@ export interface PanelSnapshotInput {
       fetched_bytes_count?: number;
       bitrate: number;
       media?: { hash?: string };
+      meta?: { tab_id?: number };
     }
   >;
   notifications: ReadonlyMap<
@@ -336,6 +339,7 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
       download_id: downloadId,
       status: entry.status,
       ...(entry.media?.hash !== undefined ? { media_hash: entry.media.hash } : {}),
+      ...(entry.meta?.tab_id !== undefined ? { tab_id: entry.meta.tab_id } : {}),
       ...(entry.percent !== undefined ? { percent: entry.percent } : {}),
       ...(entry.fetched_bytes_count !== undefined ? { fetched_bytes_count: entry.fetched_bytes_count } : {}),
       ...(entry.bitrate !== undefined ? { bitrate: entry.bitrate } : {}),
@@ -491,10 +495,12 @@ function parseDownloadRow(value: unknown): PanelDownloadRow | undefined {
   const fetched = asFiniteNumber(value.fetched_bytes_count);
   const bitrate = asFiniteNumber(value.bitrate);
   const mediaHash = asString(value.media_hash);
+  const tabId = asFiniteNumber(value.tab_id);
   return {
     download_id: downloadId,
     status,
     ...(mediaHash !== undefined && mediaHash.length > 0 ? { media_hash: mediaHash } : {}),
+    ...(tabId !== undefined ? { tab_id: tabId } : {}),
     ...(percent !== undefined ? { percent } : {}),
     ...(fetched !== undefined ? { fetched_bytes_count: fetched } : {}),
     ...(bitrate !== undefined ? { bitrate } : {}),

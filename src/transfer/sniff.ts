@@ -52,8 +52,30 @@ const SAME_CONTAINER: readonly ReadonlySet<string>[] = [
 const sameContainer = (left: string, right: string): boolean =>
   left === right || SAME_CONTAINER.some((group) => group.has(left) && group.has(right));
 
+/** More ID3 tags in a row than any real file has. */
+const MAX_ID3_TAGS = 8;
+
+/** Offset after the ID3 tags at the start: they can precede any audio stream, also repeatedly. */
+function skipId3Tags(bytes: Uint8Array): number {
+  let offset = 0;
+  for (let tag = 0; tag < MAX_ID3_TAGS && ascii(bytes, offset, 3) === "ID3"; tag += 1) {
+    // The size is stored as four 7-bit bytes after the 6-byte header start.
+    const size = [6, 7, 8, 9].reduce((sum, index) => (sum << 7) | ((bytes[offset + index] ?? 0) & 0x7f), 0);
+    offset += 10 + size;
+  }
+  return offset;
+}
+
 /** Sniff one of the containers the browser/worker can produce. */
 export function sniffMediaExtension(bytes: Uint8Array): string | undefined {
+  const start = skipId3Tags(bytes);
+  if (start === 0) return sniffContainer(bytes);
+  // What follows the tags decides; most often it is not in this chunk, and then it is an MP3.
+  const tagged = sniffContainer(bytes.subarray(start));
+  return tagged === "aac" || tagged === "flac" ? tagged : "mp3";
+}
+
+function sniffContainer(bytes: Uint8Array): string | undefined {
   if (bytes.length === 0) return undefined;
 
   // ISO BMFF / fragmented MP4.
@@ -74,13 +96,6 @@ export function sniffMediaExtension(bytes: Uint8Array): string | undefined {
   if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WAVE") return "wav";
   if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "AVI ") return "avi";
   if (ascii(bytes, 0, 4) === "fLaC") return "flac";
-  if (ascii(bytes, 0, 3) === "ID3") {
-    // An ID3 tag can precede any audio stream; what follows it decides. Its size is stored as four
-    // 7-bit bytes after the 6-byte header start.
-    const size = [6, 7, 8, 9].reduce((sum, index) => (sum << 7) | ((bytes[index] ?? 0) & 0x7f), 0);
-    const after = sniffMediaExtension(bytes.subarray(10 + size));
-    return after === "aac" || after === "flac" ? after : "mp3";
-  }
   // ADTS (raw AAC) uses the MPEG audio sync word with layer bits 00, which MP3 never has.
   if (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xf6) === 0xf0) return "aac";
   if (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0) return "mp3";

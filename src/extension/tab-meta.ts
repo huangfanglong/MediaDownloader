@@ -3,6 +3,26 @@ import { loadSmartnaming, materializeRule, selectRule } from "../naming/rules.js
 import { effectiveDefaultAction, type PersistentSettings } from "../settings/local.js";
 import type { BrowserGateway } from "./gateways.js";
 
+/**
+ * Apply changed naming settings to details that were collected before; false when nothing about the
+ * names changed. Folder and template take effect at once. Only a page element that the old rule did
+ * not name stays empty until the page has been asked again.
+ */
+export function renameTabMeta(meta: TabMeta, previous: PersistentSettings, next: PersistentSettings): boolean {
+  if (
+    next.download_directory === previous.download_directory &&
+    next.smartnaming.source === previous.smartnaming.source
+  ) {
+    return false;
+  }
+  const ruleOf = (settings: PersistentSettings): ReturnType<typeof selectRule> =>
+    selectRule(loadSmartnaming(settings.smartnaming.source), meta.url?.href);
+  const selected = ruleOf(next);
+  const known = ruleOf(previous).selector === selected.selector ? meta.smartnaming_rule.selector : null;
+  meta.smartnaming_rule = materializeRule(selected, known, next.download_directory);
+  return true;
+}
+
 /** Capture page title/thumbnail and the smart-naming rule for a tab; undefined when it is gone. */
 export async function collectTabMeta(
   gateway: Pick<BrowserGateway, "tabs" | "scripting">,

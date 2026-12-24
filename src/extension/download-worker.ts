@@ -46,7 +46,6 @@ import {
   headersForPlan,
   fetchBytes,
   scopedHeadersFor,
-  type FetchBytesOptions,
   type FetchLike,
 } from "../transfer/fetch.js";
 import { resolveTransferLimits, type TransferLimits } from "../transfer/limits.js";
@@ -61,8 +60,10 @@ import {
   mergeArgs,
   mp3Args,
   remuxTsArgs,
+  type ExtraStreams,
   type FfmpegJob,
   type FfmpegRunnerLike,
+  type MediaFacts,
 } from "../transfer/ffmpeg.js";
 import { bytesForRange, parseByteRange } from "../transfer/range-integrity.js";
 import { declaredSize, fetchRanged, isRangeBoundCdn } from "../transfer/ranged.js";
@@ -169,8 +170,8 @@ function impossibleFormat(plan: DownloadPlan): string | undefined {
     : "WebM output needs a WebM source; choose a WebM quality or keep Auto";
 }
 
-/** What one HLS transfer shares between its playlists. */
-interface HlsContext {
+/** What the steps of one transfer share. */
+interface TransferContext {
   /** Collects why the output is not the whole media. */
   gaps: IncompleteReason[];
   /** Text of the plan's own playlist when it was already read to resolve the plan. */
@@ -555,40 +556,6 @@ export class DownloadWorker {
     return ok(fetched.value.bytes);
   }
 
-  /**
-   * Fetch a media file the user asked for, following a redirect when there is one.
-   *
-   * The first request carries the page's captured headers and therefore may not be redirected: a
-   * redirect would forward them to another host. A player URL that answers with a redirect then
-   * fails like a network error, so it is requested once more without those headers, the way the
-   * page's own player does, and the address it ends at is checked before the body is read.
-   */
-  private async fetchDirect(
-    url: URL,
-    captureOrigin: string,
-    headers: Headers,
-    nothingReceived: () => boolean,
-    options: Pick<FetchBytesOptions, "signal" | "onChunk" | "onTotalSize">,
-  ): ReturnType<typeof fetchBytes> {
-    const first = await fetchBytes(
-      this.deps.fetchImpl,
-      url.href,
-      { headers },
-      { ...options, redirect: "error" },
-    );
-    if (first.tag === "Ok" || first.error.kind !== "other" || !nothingReceived()) return first;
-    return fetchBytes(
-      this.deps.fetchImpl,
-      url.href,
-      { headers: new Headers() },
-      {
-        ...options,
-        redirect: "follow",
-        acceptUrl: (finalUrl) => isSafeManifestChildUrl(new URL(finalUrl), captureOrigin),
-      },
-    );
-  }
-
   /** Revoke the blob URL and remove the OPFS entry of a staged intermediate. */
   private async cleanupStagedTransfer(
     root: OpfsRoot,
@@ -662,11 +629,13 @@ export class DownloadWorker {
         }
       } else {
         const directUrl = plan.url.href;
-        let fetched = await this.fetchDirect(plan.url, captureOrigin, scopedHeaders, () => total === 0, {
-          signal,
-          onChunk,
-          onTotalSize,
-        });
+        // A redirect is reported to the service, which checks its target before asking for it.
+        let fetched = await fetchBytes(
+          this.deps.fetchImpl,
+          directUrl,
+          { headers: scopedHeaders },
+          { signal, onChunk, onTotalSize, redirect: "error" },
+        );
         if (
           fetched.tag === "Err" &&
           total === 0 &&
@@ -766,16 +735,22 @@ export class DownloadWorker {
           return err(`ranged ${ranged.error.kind}${status}: ${ranged.error.message ?? "download failed"}`);
         }
       } else {
-        const fetched = await this.fetchDirect(url, captureOrigin, scopedHeaders, () => total === 0, {
-          signal,
-          onChunk: async (chunk) => {
-            await onChunk(chunk);
-            onProgress?.(total, totalSize);
+        const fetched = await fetchBytes(
+          this.deps.fetchImpl,
+          url.href,
+          { headers: scopedHeaders },
+          {
+            signal,
+            onChunk: async (chunk) => {
+              await onChunk(chunk);
+              onProgress?.(total, totalSize);
+            },
+            onTotalSize: (reportedTotal) => {
+              totalSize = reportedTotal;
+            },
+            redirect: "error",
           },
-          onTotalSize: (reportedTotal) => {
-            totalSize = reportedTotal;
-          },
-        });
+        );
         if (fetched.tag === "Err") {
           await staged.abort();
           const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
@@ -924,13 +899,10 @@ export class DownloadWorker {
     });
   }
 
-  /** Playing time of a staged file, for plans that do not know it. */
-  private async measureDuration(file: File, signal: AbortSignal | undefined): Promise<number | undefined> {
-    const measured = await this.enqueueFfmpeg(
-      async () => ok(await this.deps.ffmpeg?.durationOf?.(file)),
-      signal,
-    );
-    return measured.tag === "Ok" ? measured.value : undefined;
+  /** Playing time and extra streams of a staged file, neither of which a plan knows. */
+  private async inspect(file: File, signal: AbortSignal | undefined): Promise<MediaFacts | undefined> {
+    const facts = await this.enqueueFfmpeg(async () => ok(await this.deps.ffmpeg?.inspect?.(file)), signal);
+    return facts.tag === "Ok" ? facts.value : undefined;
   }
 
   private async runFfmpegDirect(job: FfmpegJob): Promise<Result<Uint8Array, string>> {
@@ -1018,7 +990,7 @@ export class DownloadWorker {
   private async transferPlan(
     plan: DownloadPlan,
     signal: AbortSignal | undefined,
-    hls: HlsContext,
+    context: TransferContext,
   ): Promise<Result<TransferOutcome, string>> {
     const impossible = impossibleFormat(plan);
     if (impossible !== undefined) return err(impossible);
@@ -1207,7 +1179,7 @@ export class DownloadWorker {
                 // Copy can fail for mixed codec families; one transcode retry is cheaper than failing.
                 if (copied.error === "user_abort") return copied;
                 if (container === "mkv") return err(`ffmpeg merge failed: ${copied.error}`);
-                duration ??= await this.measureDuration(videoStaged.value.file, signal);
+                duration ??= (await this.inspect(videoStaged.value.file, signal))?.duration;
                 if (duration === undefined || duration > MAX_TRANSCODE_SECONDS) {
                   return err(`ffmpeg merge failed and transcoding is limited to 3-minute clips: ${copied.error}`);
                 }
@@ -1238,10 +1210,10 @@ export class DownloadWorker {
       } else if (ffmpeg === undefined) {
         // No FFmpeg: assemble both playlists and merge the assembled tracks straight into a staged
         // file, so only the two tracks are resident instead of the merged output as well.
-        const videoAssembled = await this.assembleHls(plan, headers, signal, hls);
+        const videoAssembled = await this.assembleHls(plan, headers, signal, context);
         if (videoAssembled.tag === "Err") return videoAssembled;
         const audioPlan = { ...plan, url: plan.url_audio };
-        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, hls);
+        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, context);
         if (audioAssembled.tag === "Err") return audioAssembled;
         const muxed = await this.muxStagedTracks(
           root,
@@ -1262,13 +1234,13 @@ export class DownloadWorker {
         // HLS with a separate audio rendition: stream both playlists into OPFS, then merge the
         // staged files instead of buffering the complete video and audio first.
         const streamBase = { root, downloadId: plan.download_id };
-        const videoAssembled = await this.assembleHls(plan, headers, signal, hls, {
+        const videoAssembled = await this.assembleHls(plan, headers, signal, context, {
           ...streamBase,
           suffix: "-video",
         });
         if (videoAssembled.tag === "Err") return videoAssembled;
         const audioPlan = { ...plan, url: plan.url_audio };
-        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, hls, {
+        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, context, {
           ...streamBase,
           suffix: "-audio",
         });
@@ -1341,7 +1313,7 @@ export class DownloadWorker {
     } else if (isHlsStrategy(plan.strategy)) {
       // Always stage the assembled playlist: plain saves hand the file on untouched, and the
       // conversion/remux paths read a WORKERFS-mounted File instead of buffering the media.
-      const assembled = await this.assembleHls(plan, headers, signal, hls, {
+      const assembled = await this.assembleHls(plan, headers, signal, context, {
         root,
         downloadId: plan.download_id,
       });
@@ -1509,21 +1481,29 @@ export class DownloadWorker {
           // it is reserved for clips known to be short. Direct files carry no duration in the
           // plan; ask FFmpeg instead of assuming zero, which let hours of video into the encoder.
           const intoMp4 = requestedFormat === "mp4" && extension !== "mp4";
-          if (intoMp4 && conversionInput !== undefined) {
-            duration ??= await this.measureDuration(conversionInput.file, signal);
-          }
+          const facts =
+            conversionInput === undefined ? undefined : await this.inspect(conversionInput.file, signal);
+          duration ??= facts?.duration;
           const isShort = duration !== undefined && duration <= MAX_TRANSCODE_SECONDS;
           const friendly = MP4_FRIENDLY_SOURCES.has(extension);
           /** Whether to re-encode, in the order to try. */
           const attempts = !intoMp4 ? [false] : friendly ? (isShort ? [false, true] : [false]) : [isShort];
           const transcode = attempts[0] ?? false;
           if (conversionInput !== undefined) {
+            const extraModes: ExtraStreams[] =
+              facts?.hasExtras === false
+                ? ["drop"]
+                : targetContainer === "mp4"
+                  ? ["convert", "drop"]
+                  : ["copy", "convert", "drop"];
             let converted: Result<StagedTransfer, string> = err("nothing was converted");
-            for (const reencode of attempts) {
+            for (const [reencode, extras] of attempts.flatMap((mode) =>
+              extraModes.map((extra) => [mode, extra] as const),
+            )) {
               converted = await this.runFfmpegStaged(
                 {
                   inputs,
-                  args: convertArgs(inputName, outputName, targetContainer, reencode),
+                  args: convertArgs(inputName, outputName, targetContainer, reencode, extras),
                   outputName,
                 },
                 root,
@@ -1532,6 +1512,9 @@ export class DownloadWorker {
                 plan.download_id,
                 signal,
               );
+              if (converted.tag === "Ok" && extras === "drop" && facts?.hasExtras !== false) {
+                context.gaps.push({ kind: "dropped_streams" });
+              }
               if (converted.tag === "Ok" || converted.error === "user_abort") break;
             }
             if (converted.tag === "Err" && intoMp4 && !isShort && converted.error !== "user_abort") {
@@ -1599,7 +1582,7 @@ export class DownloadWorker {
     plan: DownloadPlan,
     headers: Headers,
     signal: AbortSignal | undefined,
-    hls: HlsContext,
+    context: TransferContext,
     stream?: { root: OpfsRoot; downloadId: string; suffix?: string },
   ): Promise<Result<{
     bytes: Uint8Array;
@@ -1615,9 +1598,9 @@ export class DownloadWorker {
       plan.headers_origin !== undefined && plan.headers_origin !== ""
         ? plan.headers_origin
         : plan.url.origin;
-    const known = hls.playlist;
+    const known = context.playlist;
     // The playlist text read while resolving the plan belongs to the first assembly only.
-    hls.playlist = undefined;
+    context.playlist = undefined;
     const playlistResult =
       known !== undefined
         ? ok(known)
@@ -2173,7 +2156,7 @@ export class DownloadWorker {
     }
     // Accepted, but not whole: the caller has to tell the user what the file is missing.
     if (failed > 0) {
-      hls.gaps.push({
+      context.gaps.push({
         kind: "missing_segments",
         missing: failed,
         total: annotatedDescriptors.length,
@@ -2181,7 +2164,7 @@ export class DownloadWorker {
       });
     }
     if (parsed.isLive) {
-      hls.gaps.push({
+      context.gaps.push({
         kind: "live_window",
         ...(totalDurationS > 0 ? { seconds: totalDurationS } : {}),
       });

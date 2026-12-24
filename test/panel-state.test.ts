@@ -2,13 +2,13 @@ import { describe, expect, it } from "vitest";
 import { MEDIA_SELECTION_CAP, MediaSelections } from "../src/extension/panel-state.js";
 
 describe("panel per-media selections", () => {
-  it("merges control changes into one entry", () => {
+  it("merges control changes into one entry and invents nothing for the others", () => {
     const selections = new MediaSelections();
     expect(selections.get("h1")).toBeUndefined();
-    selections.save("h1", { quality: "2" });
-    expect(selections.get("h1")).toEqual({ quality: "2", format: "", source: "" });
     selections.save("h1", { format: "mkv" });
-    expect(selections.get("h1")).toEqual({ quality: "2", format: "mkv", source: "" });
+    expect(selections.get("h1")).toEqual({ format: "mkv" });
+    selections.save("h1", { quality: "2" });
+    expect(selections.get("h1")).toEqual({ quality: "2", format: "mkv" });
     selections.save("h1", { source: "hls" });
     expect(selections.get("h1")).toEqual({ quality: "2", format: "mkv", source: "hls" });
   });

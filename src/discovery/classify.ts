@@ -223,16 +223,24 @@ export function mimeToDemuxer(
   return undefined;
 }
 
-/** File extensions of the audio types browsers can play, for responses whose URL has none. */
-const AUDIO_TYPE_EXTENSIONS: Readonly<Record<string, string>> = {
-  "audio/aac": "aac",
-  "audio/flac": "flac",
-  "audio/mp4": "m4a",
-  "audio/ogg": "ogg",
-  "audio/opus": "opus",
-  "audio/webm": "webm",
-  "audio/x-flac": "flac",
-  "audio/x-m4a": "m4a",
+/**
+ * Audio types browsers can play, each with the extension it stands for and then other usual names of
+ * the same container.
+ */
+const AUDIO_TYPE_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
+  "audio/aac": ["aac"],
+  "audio/aacp": ["aac"],
+  "audio/flac": ["flac"],
+  "audio/mp4": ["m4a"],
+  "audio/mpeg": ["mp3", "mp2"],
+  "audio/ogg": ["ogg", "oga", "opus"],
+  "audio/opus": ["opus", "ogg", "oga"],
+  "audio/wav": ["wav"],
+  "audio/wave": ["wav"],
+  "audio/webm": ["webm"],
+  "audio/x-flac": ["flac"],
+  "audio/x-m4a": ["m4a"],
+  "audio/x-wav": ["wav"],
 };
 
 /**
@@ -240,14 +248,17 @@ const AUDIO_TYPE_EXTENSIONS: Readonly<Record<string, string>> = {
  *
  * The recovered MIME table answers what the original would *produce* from a type, so it calls
  * every AAC file "mp3" and every Ogg file "oga". A direct file is saved untouched and has to be
- * offered (and converted) as what it is.
+ * offered (and converted) as what it is. A type the server states outranks the name in the URL,
+ * which only chooses between names of that same container.
  */
 export function directAudioExtension(contentType: string | undefined, url: URL): string | undefined {
   const mime = contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
   if (!mime.startsWith("audio/")) return undefined;
-  const named = extensionFromUrl(url);
-  if (named !== undefined && named !== "mp4" && isKnownMediaFileExtension(named)) return named;
-  return AUDIO_TYPE_EXTENSIONS[mime];
+  const raw = extensionFromUrl(url);
+  const named = raw !== undefined && raw !== "mp4" && isKnownMediaFileExtension(raw) ? raw : undefined;
+  const stated = AUDIO_TYPE_EXTENSIONS[mime];
+  if (stated === undefined) return named;
+  return named !== undefined && stated.includes(named) ? named : stated[0];
 }
 
 /** One row of a codec → demuxer table (original `gv` video rows / `hv` audio rows). */

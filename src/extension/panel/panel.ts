@@ -134,25 +134,30 @@ function cancelDownloads(downloads: PanelSnapshot["downloading"]): void {
 const startedAt = new Map<string, number>();
 const CANCEL_GUARD_MS = 1_000;
 
+/** This tab's downloads of a media row. Another tab may be downloading the same media. */
 const downloadsOf = (snapshot: PanelSnapshot | undefined, hash: string): PanelSnapshot["downloading"] =>
-  snapshot?.downloading.filter((entry) => entry.media_hash === hash) ?? [];
+  snapshot?.downloading.filter((entry) => entry.media_hash === hash && entry.tab_id === snapshot.tab_id) ?? [];
 
-/** A row's button starts its download, or stops it while it runs. */
+/** A row's button starts its download, or stops it while this tab is downloading it. */
 function syncRowButton(button: HTMLButtonElement, snapshot: PanelSnapshot): void {
   const { mediaHash, label = "", disabledReason } = button.dataset;
   if (mediaHash === undefined) return;
-  const busy = downloadsOf(snapshot, mediaHash).length > 0;
-  button.dataset.action = busy ? "cancel" : "download";
-  button.disabled = !busy && disabledReason !== undefined;
-  button.textContent = busy ? "Cancel" : disabledReason !== undefined ? "Unavailable" : "Download";
-  button.setAttribute(
-    "aria-label",
-    busy
-      ? `Cancel the download of ${label}`
-      : disabledReason !== undefined
-        ? `${label}: ${disabledReason}`
-        : `Download ${label}`,
-  );
+  const set = (action: string, text: string, description: string, disabled = false): void => {
+    button.dataset.action = action;
+    button.disabled = disabled;
+    button.textContent = text;
+    button.title = disabled ? description : "";
+    button.setAttribute("aria-label", description);
+  };
+  if (downloadsOf(snapshot, mediaHash).length > 0) {
+    set("cancel", "Cancel", `Cancel the download of ${label}`);
+  } else if (snapshot.downloading.some((entry) => entry.media_hash === mediaHash)) {
+    set("busy", "Downloading", `${label} is being downloaded in another tab`, true);
+  } else if (disabledReason !== undefined) {
+    set("none", "Unavailable", `${label}: ${disabledReason}`, true);
+  } else {
+    set("download", "Download", `Download ${label}`);
+  }
 }
 
 function formatDuration(duration: string | number | undefined): string | undefined {
@@ -162,10 +167,6 @@ function formatDuration(duration: string | number | undefined): string | undefin
   const minutes = Math.floor(total / 60);
   const seconds = total % 60;
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
-}
-
-function saveSelection(hash: string, patch: Partial<{ quality: string; format: string; source: string }>): void {
-  SELECTIONS.save(hash, patch);
 }
 
 function createThumbnail(mediaWrap: HTMLElement, row: PanelSnapshot["media"][number]): void {
@@ -396,7 +397,7 @@ function createSourceControl(row: PanelSnapshot["media"][number]): HTMLElement |
   }
   const saved = SELECTIONS.get(row.hash)?.source;
   select.value = saved !== undefined && sources.some((source) => source.value === saved) ? saved : "fmt";
-  select.addEventListener("change", () => saveSelection(row.hash, { source: select.value }));
+  select.addEventListener("change", () => SELECTIONS.save(row.hash, { source: select.value }));
   return select;
 }
 
@@ -427,7 +428,7 @@ function createSelectors(
     qualitySelect.value =
       saved?.quality ?? String(row.preferred_variant ?? qualitySelect.options[0]?.value ?? "0");
     if (qualitySelect.selectedIndex < 0) qualitySelect.selectedIndex = 0;
-    qualitySelect.addEventListener("change", () => saveSelection(row.hash, { quality: qualitySelect?.value ?? "0" }));
+    qualitySelect.addEventListener("change", () => SELECTIONS.save(row.hash, { quality: qualitySelect?.value ?? "0" }));
     details.append(qualitySelect);
   }
 
@@ -470,7 +471,7 @@ function createSelectors(
   }
   syncAutoLabel();
   formatSelect.value = saved?.format ?? "";
-  formatSelect.addEventListener("change", () => saveSelection(row.hash, { format: formatSelect.value }));
+  formatSelect.addEventListener("change", () => SELECTIONS.save(row.hash, { format: formatSelect.value }));
   qualitySelect?.addEventListener("change", syncAutoLabel);
   details.append(formatSelect);
 
@@ -526,7 +527,6 @@ function renderRows(snapshot: PanelSnapshot): void {
     button.dataset.mediaHash = row.hash;
     button.dataset.label = row.label;
     if (row.download_disabled_reason !== undefined) button.dataset.disabledReason = row.download_disabled_reason;
-    button.title = row.download_disabled_reason ?? "";
     syncRowButton(button, snapshot);
     button.addEventListener("click", () => {
       const running = downloadsOf(lastSnapshot, row.hash);

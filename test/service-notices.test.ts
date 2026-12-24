@@ -195,6 +195,15 @@ describe("a finished download", () => {
     expect(gateway.notificationLog[0]).toMatchObject({ title: "Download incomplete", message: notice?.message });
   });
 
+  it("can be cleared from the notices whatever it was called, unlike a failure", async () => {
+    const { service } = await finish({ missing: 1 });
+    const { notifications } = service.getSession();
+    notifications.set("live", { type: "download_live_part", message: "show.m2ts" });
+    notifications.set("failed", { type: "download_error", details: "HTTP 404" });
+    await service.handleMessage(command(MSG.contentToService.ClearCompleted, null));
+    expect([...notifications.keys()]).toEqual(["failed"]);
+  });
+
   it("is written to the stored history only outside private windows", async () => {
     expect((await finish({ missing: 0 })).service.getSettings().downloaded.size).toBe(1);
     expect((await finish({ missing: 0, incognito: true })).service.getSettings().downloaded.size).toBe(0);

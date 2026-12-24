@@ -42,6 +42,13 @@ describe("media container sniffing", () => {
     expect(sniffMediaExtension(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 3, 1, 2, 3, 0xff, 0xf1]))).toBe("aac");
   });
 
+  it("reads past several ID3 tags, but not past an endless chain of them", () => {
+    const tag = [0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0];
+    expect(sniffMediaExtension(new Uint8Array([...tag, ...tag, 0xff, 0xf1]))).toBe("aac");
+    const chain = new Uint8Array(1_000_000).map((_, index) => tag[index % tag.length] ?? 0);
+    expect(sniffMediaExtension(chain)).toBe("mp3");
+  });
+
   it("keeps a planned name that says more about the same container", () => {
     const ogg = new TextEncoder().encode("OggS");
     expect(normalizeMediaOutputExtension("ogv", ogg, true)).toBe("ogv");

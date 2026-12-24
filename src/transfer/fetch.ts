@@ -407,8 +407,6 @@ export interface FetchBytesOptions {
   signal?: AbortSignal;
   /** Redirect handling; automatic callers pass `"error"` so a request cannot leave the gated URL. */
   redirect?: RequestRedirect;
-  /** Checks the address a redirect led to before any of the body is read. */
-  acceptUrl?: (finalUrl: string) => boolean;
   /** Write chunks to a consumer instead of retaining and concatenating the complete body. */
   onChunk?: (chunk: Uint8Array) => void | Promise<void>;
   /** Full response size from Content-Range or Content-Length, before body streaming begins. */
@@ -530,10 +528,6 @@ async function fetchBytesAttempt(
   if (!response.ok)
     return err(otherError(`Unkown failure - status ${response.status}`));
   if (response.body === null) return err(otherError("No body"));
-  if (options.acceptUrl !== undefined && response.url && !options.acceptUrl(response.url)) {
-    await response.body.getReader().cancel?.().catch(() => undefined);
-    return err(otherError("redirected to an address that is not allowed"));
-  }
 
   const totalBytes = responseTotalBytes(response);
   const timeoutMs = options.timeoutMs ?? BODY_READ_TIMEOUT_MS;

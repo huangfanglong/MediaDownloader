@@ -39,6 +39,13 @@ export class BoundedCache<Key, Value> {
     }
   }
 
+  delete(key: Key): void {
+    const entry = this.entries.get(key);
+    if (entry === undefined) return;
+    this.entries.delete(key);
+    this.onEvict(entry.value, key);
+  }
+
   prune(): void {
     const now = this.now();
     for (const [key, entry] of this.entries) {

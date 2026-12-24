@@ -110,6 +110,11 @@ export interface WebRequestGateway {
     filter: WebRequestFilter,
     extra: string[],
   ): () => void;
+  /** A server answered with a redirect; also reported when the request does not follow it. */
+  onBeforeRedirect(
+    handler: (details: WebRequestDetails & { redirectUrl: string }) => void,
+    filter: WebRequestFilter,
+  ): () => void;
 }
 
 export interface DownloadRequest {

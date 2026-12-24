@@ -58,13 +58,21 @@ export class FfmpegAbortedError extends Error {
   }
 }
 
+/** What a file's headers say about it. */
+export interface MediaFacts {
+  /** Playing time in seconds, when the container states one. */
+  duration?: number;
+  /** It carries subtitles or attachments (fonts, covers) besides video and audio. */
+  hasExtras: boolean;
+}
+
 /** Injectable seam so the download worker can be unit-tested without WASM. */
 export interface FfmpegRunnerLike {
   run(job: FfmpegJob): Promise<Uint8Array>;
   /** Optional streaming output: the worker writes directly into OPFS staging. */
   runToStaging?(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void>;
-  /** Playing time of a file in seconds; undefined when its container does not state one. */
-  durationOf?(file: File): Promise<number | undefined>;
+  /** Read a file's headers; undefined when FFmpeg does not understand them. */
+  inspect?(file: File): Promise<MediaFacts | undefined>;
 }
 
 /**
@@ -129,11 +137,33 @@ export function mergeArgs(
 }
 
 /**
- * Streams a copy job takes from its input. `-map 0` also selects data streams, and HLS transport
- * streams often carry one (timed ID3 metadata) that neither MP4 nor Matroska can store, which made
- * FFmpeg refuse the whole job after the download had finished.
+ * Video and audio of an input, copied. `-map 0` also selects data streams, and HLS transport streams
+ * often carry one (timed ID3 metadata) that neither MP4 nor Matroska can store, which made FFmpeg
+ * refuse the whole job after the download had finished.
  */
 const COPY_STREAMS = ["-map", "0:v?", "-map", "0:a?", "-c", "copy"] as const;
+
+/**
+ * What a conversion does with subtitles and attachments: copy them, rewrite text subtitles in the
+ * new container's own format, or leave them out. A container refuses the whole job over a single
+ * stream it cannot store, so callers try these in this order.
+ */
+export type ExtraStreams = "copy" | "convert" | "drop";
+
+/** The one text subtitle format every player of a container understands. */
+const TEXT_SUBTITLES = { mp4: "mov_text", mkv: "srt", webm: "webvtt" } as const;
+
+function extraStreamArgs(container: Exclude<FfmpegContainer, "mp3">, extras: ExtraStreams): string[] {
+  if (extras === "drop") return [];
+  return [
+    "-map",
+    "0:s?",
+    "-c:s",
+    extras === "copy" ? "copy" : TEXT_SUBTITLES[container],
+    // Only Matroska can hold attached files.
+    ...(container === "mkv" ? ["-map", "0:t?", "-c:t", "copy"] : []),
+  ];
+}
 
 /** ffmpeg args for repackaging a transport stream as MP4 without re-encoding. */
 export function remuxTsArgs(inputName: string, outputName: string): string[] {
@@ -149,32 +179,17 @@ export function mp3Args(inputName: string, outputName: string): string[] {
 export function convertArgs(
   inputName: string,
   outputName: string,
-  container: FfmpegContainer,
+  container: Exclude<FfmpegContainer, "mp3">,
   transcode: boolean,
+  extras: ExtraStreams = "drop",
 ): string[] {
   const args = ["-hide_banner", "-y", "-i", inputName];
-  if (!transcode) return [...args, ...COPY_STREAMS, outputName];
-  if (container === "webm") {
-    return [...args, "-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "libvpx", "-b:v", "2M", "-c:a", "libopus", outputName];
-  }
-  return [
-    ...args,
-    "-map",
-    "0:v:0?",
-    "-map",
-    "0:a:0?",
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    "23",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "160k",
-    outputName,
-  ];
+  const tail = [...extraStreamArgs(container, extras), outputName];
+  if (!transcode) return [...args, ...COPY_STREAMS, ...tail];
+  args.push("-map", "0:v:0?", "-map", "0:a:0?");
+  return container === "webm"
+    ? [...args, "-c:v", "libvpx", "-b:v", "2M", "-c:a", "libopus", ...tail]
+    : [...args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", ...tail];
 }
 
 /** Location of the vendored files (`vendor/ffmpeg/*`, `vendor/core/*`) from a worker page. */
@@ -240,8 +255,8 @@ export class FfmpegRunner implements FfmpegRunnerLike {
     return this.enqueue(() => this.stoppable(job.signal, () => this.runStagingExclusive(job, target)));
   }
 
-  durationOf(file: File): Promise<number | undefined> {
-    return this.enqueue(() => this.probeDuration(file));
+  inspect(file: File): Promise<MediaFacts | undefined> {
+    return this.enqueue(() => this.probe(file));
   }
 
   /**
@@ -271,21 +286,27 @@ export class FfmpegRunner implements FfmpegRunnerLike {
     this.loading = undefined;
   }
 
-  private async probeDuration(file: File): Promise<number | undefined> {
+  private async probe(file: File): Promise<MediaFacts | undefined> {
     const mountPoint = "/media-downloader-probe";
-    const report = "media-downloader-duration.txt";
+    const report = "media-downloader-probe.txt";
     const ffmpeg = await this.ensureLoaded();
     await ffmpeg.createDir(mountPoint).catch(() => undefined);
     try {
       await ffmpeg.mount(FFFSType.WORKERFS, { blobs: [{ name: file.name, data: file }] }, mountPoint);
+      // Its exit code is always -1 here; the report is what tells success from failure.
       await ffmpeg.ffprobe([
-        "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", `${mountPoint}/${file.name}`, "-o", report,
+        "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+        "-of", "default=noprint_wrappers=1", `${mountPoint}/${file.name}`, "-o", report,
       ]);
-      const seconds = Number.parseFloat(String(await ffmpeg.readFile(report, "utf8")));
-      return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+      const text = String(await ffmpeg.readFile(report, "utf8"));
+      if (!/^codec_type=/mu.test(text)) return undefined;
+      const seconds = Number.parseFloat(/^duration=(.+)$/mu.exec(text)?.[1] ?? "");
+      return {
+        ...(Number.isFinite(seconds) && seconds > 0 ? { duration: seconds } : {}),
+        hasExtras: /^codec_type=(?:subtitle|attachment)$/mu.test(text),
+      };
     } catch {
-      return undefined; // the caller treats an unknown duration as a long one
+      return undefined; // callers treat what they do not know as the less convenient case
     } finally {
       await ffmpeg.deleteFile(report).catch(() => undefined);
       await ffmpeg.unmount(mountPoint).catch(() => undefined);

@@ -2,6 +2,7 @@
  * Which file a requested format produces, and what happens when FFmpeg cannot make it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { reportFinished } from "../src/extension/download-report.js";
 import { applyOutputFormat } from "../src/plan/output-format.js";
 import { FfmpegAbortedError } from "../src/transfer/ffmpeg.js";
 import type { DownloadPlan } from "../src/core/types.js";
@@ -98,6 +99,50 @@ describe("requested formats", () => {
   });
 });
 
+describe("subtitles and attachments", () => {
+  const subtitlesOf = (args: readonly string[]): string | undefined =>
+    args.includes("0:s?") ? args[args.indexOf("-c:s") + 1] : undefined;
+  const convert = async (format: "mp4" | "mkv", options: Parameters<typeof fakeFfmpeg>[0]) => {
+    const ffmpeg = fakeFfmpeg({ duration: 7200, ...options });
+    const { worker } = makeWorker(async () => reply(200, text("x")), { ffmpeg });
+    const source = format === "mkv" ? direct("talk.webm", "webm") : direct("film.mkv", "mkv");
+    const outcome = await worker.runPlan(applyOutputFormat(source, format));
+    return { outcome, tried: ffmpeg.jobs.map((job) => subtitlesOf(job.args)) };
+  };
+
+  it("are copied into MKV, and text subtitles are carried over to MP4", async () => {
+    const mkv = await convert("mkv", { extras: true });
+    expect(mkv.tried).toEqual(["copy"]);
+    expect(mkv.outcome.tag === "Ok" && mkv.outcome.value.incomplete).toBeUndefined();
+    expect((await convert("mp4", { extras: true })).tried).toEqual(["mov_text"]);
+  });
+
+  it("are rewritten when the container cannot take them as they are", async () => {
+    const { outcome, tried } = await convert("mkv", { extras: true, fail: (job) => subtitlesOf(job.args) === "copy" });
+    expect(tried).toEqual(["copy", "srt"]);
+    expect(outcome.tag === "Ok" && outcome.value.incomplete).toBeUndefined();
+  });
+
+  it("are not lost without a word when nothing else works", async () => {
+    const { outcome, tried } = await convert("mkv", { extras: true, fail: (job) => subtitlesOf(job.args) !== undefined });
+    expect(tried).toEqual(["copy", "srt", undefined]);
+    if (outcome.tag === "Err") throw new Error(outcome.error);
+    expect(outcome.value.incomplete).toEqual({ kind: "dropped_streams" });
+    expect(reportFinished(direct("talk.webm", "webm"), outcome.value)).toMatchObject({
+      notification: {
+        type: "download_incomplete",
+        message: "clip.mkv: its subtitles or attachments do not fit into this format",
+      },
+    });
+  });
+
+  it("cost a file without any of them no extra attempt", async () => {
+    const { outcome, tried } = await convert("mkv", { extras: false, fail: () => true });
+    expect(outcome.tag).toBe("Err");
+    expect(tried).toEqual([undefined]);
+  });
+});
+
 describe("cancelling during FFmpeg", () => {
   it("stops the running job, frees the next download and leaves no file behind", async () => {
     const cancel = new AbortController();
@@ -128,30 +173,5 @@ describe("cancelling during FFmpeg", () => {
     expect((await next).tag).toBe("Ok");
     expect(Object.keys(written())).toEqual(["next.mp4"]);
     expect(ffmpeg.jobs).toHaveLength(2);
-  });
-});
-
-describe("media behind a redirect", () => {
-  const captured = new Headers({ authorization: "Bearer secret", referer: "https://site.test/watch" });
-  const plan = (): DownloadPlan => direct("play.mp4", "mp4", { headers: captured });
-  const redirectTo = (target: string, seen: Array<{ redirect?: string; headers: Headers }>) =>
-    async (_url: string, init?: RequestInit) => {
-      seen.push({ redirect: init?.redirect, headers: new Headers(init?.headers) });
-      if (init?.redirect === "error") throw new TypeError("Failed to fetch");
-      return reply(200, text("\0\0\0\u0014ftypisom"), { url: target });
-    };
-
-  it("is downloaded without sending the captured headers to the new host", async () => {
-    const seen: Array<{ redirect?: string; headers: Headers }> = [];
-    const { worker } = makeWorker(redirectTo("https://edge.test/real.mp4", seen));
-    expect((await worker.runPlan(plan())).tag).toBe("Ok");
-    expect(seen.map((request) => request.redirect)).toEqual(["error", "follow"]);
-    expect([...(seen[1]?.headers ?? [])]).toEqual([]);
-  });
-
-  it("is refused when it ends inside the private network", async () => {
-    const { worker, written } = makeWorker(redirectTo("http://192.168.0.1/admin", []));
-    expect((await worker.runPlan(plan())).tag).toBe("Err");
-    expect(written()).toEqual({});
   });
 });

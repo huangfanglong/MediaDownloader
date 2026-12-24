@@ -57,13 +57,16 @@ export class PageContext {
   async fetchBytes(downloadId: string, href: string, range?: string): Promise<string | undefined> {
     const target = this.resolve(downloadId, href);
     if (typeof target === "string") return undefined;
-    const ruleId = await this.allowReadBack(target.entry, target.tabId, target.url);
+    // Marks the request as ours, see allowReadBack.
+    const url = new URL(target.url);
+    url.hash = crypto.randomUUID();
+    const ruleId = await this.allowReadBack(target.entry, target.tabId, url);
     let response: unknown;
     try {
       response = await this.askFrame(target.entry, target.tabId, {
         msg: {
           name: RELAY_MESSAGES.MediaBytesRequest,
-          data: { url: target.url.href, ...(range === undefined ? {} : { range }) },
+          data: { url: url.href, ...(range === undefined ? {} : { range }) },
         },
         channel: Channel.FromServiceToInjected,
       });
@@ -107,12 +110,13 @@ export class PageContext {
 
   /**
    * The page carries the cookie and referer context that the worker lacks, but a credentialed
-   * fetch cannot read a wildcard-CORS media response. Let the originating page read this one URL
-   * back for the duration of the request.
+   * fetch cannot read a wildcard-CORS media response. Let this one request read it back.
    *
-   * Only for the host the download itself points at. A playlist can name any address as a segment,
-   * and while the rule is active the page's own scripts can read that address with the user's
-   * cookies too - a playlist made for the purpose could have exposed another site's data.
+   * Only this request, not the page: a playlist can name any address as a segment, and a rule for
+   * the bare address would let the page's own scripts read it with the user's cookies while it is
+   * active - a playlist made for the purpose could expose another site's data. `url` therefore ends
+   * in a random fragment. The browser matches rules against it but sends it nowhere, and the
+   * content script's request shows up neither in the page's service worker nor in its timings.
    */
   private async allowReadBack(
     entry: DownloadingEntry,
@@ -121,8 +125,6 @@ export class PageContext {
   ): Promise<number | undefined> {
     const origin = entry.media.initiator?.origin ?? entry.meta.url?.origin;
     if (origin === undefined || !/^https?:\/\//u.test(origin)) return undefined;
-    const { url: mediaUrl, url_audio: audioUrl } = entry.download_args;
-    if (url.origin !== mediaUrl.origin && url.origin !== audioUrl?.origin) return undefined;
     const id = Math.ceil(Math.random() * 1e8);
     try {
       await this.deps.gateway.network.updateSessionRules({

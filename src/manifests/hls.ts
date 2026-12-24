@@ -110,9 +110,10 @@ export type HlsResult =
       hasDrm: boolean;
       mediaSequence: number;
       /**
-       * A live stream's sliding window: no end marker, and earlier segments are already gone (the
-       * media sequence has moved on) or the clock says it is airing. Saving it yields only that
-       * window. A missing end marker alone proves nothing, because many finished videos omit it.
+       * Still airing: no end marker, and it is an EVENT recording that keeps growing, or a sliding
+       * window whose earlier segments are already gone (the media sequence has moved on), or the
+       * clock says so. Saving it yields only what is listed now. A missing end marker alone proves
+       * nothing, because many finished videos omit it.
        * `duration` deliberately ignores the marker (F11), so callers that save a file check this.
        */
       isLive: boolean;
@@ -460,6 +461,7 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
 
   let sawStreamInf = false;
   let hasEndMarker = false;
+  let isEvent = false;
   /** Variants whose CODECS name only audio: real choices when the playlist has no video at all. */
   const audioOnlyVariants: HlsVariant[] = [];
   let pendingVariant: PendingVariant | undefined;
@@ -543,6 +545,10 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
     }
     if (tag === "#EXT-X-ENDLIST" || (tag === "#EXT-X-PLAYLIST-TYPE" && value?.trim() === "VOD")) {
       hasEndMarker = true;
+      continue;
+    }
+    if (tag === "#EXT-X-PLAYLIST-TYPE") {
+      isEvent = value?.trim() === "EVENT";
       continue;
     }
     if (tag === "#EXT-X-MEDIA-SEQUENCE" && value !== undefined) {
@@ -665,7 +671,7 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
     duration,
     hasDrm: contentProtection.size > 0,
     mediaSequence,
-    isLive: !hasEndMarker && (mediaSequence > 1 || duration === "live"),
+    isLive: !hasEndMarker && (isEvent || mediaSequence > 1 || duration === "live"),
     ...(encryption === undefined ? {} : { encryption }),
   };
 }

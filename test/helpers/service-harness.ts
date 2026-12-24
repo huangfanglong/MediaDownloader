@@ -36,6 +36,8 @@ export class FakeChannelHub {
 export interface FakeGateway extends BrowserGateway {
   triggerResponseStarted(details: Record<string, unknown>): Promise<void>;
   triggerSendHeaders(details: Record<string, unknown>): void;
+  /** What the browser reports when a server redirects one of the extension's own requests. */
+  triggerOwnRedirect(url: string, redirectUrl: string): void;
   deliverToService(
     envelope: Envelope,
     sender?: { tab?: { id?: number }; frameId?: number; url?: string },
@@ -84,6 +86,7 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
   const tabUpdatedHandlers = new Set<(tabId: number, info: { url?: string }) => void>();
   let sendHeadersHandler: ((details: Record<string, unknown>) => void) | undefined;
   let responseStartedHandler: ((details: Record<string, unknown>) => void) | undefined;
+  let redirectHandler: ((details: Record<string, unknown>) => void) | undefined;
   const downloadChanged = new Set<(delta: { id: number; state?: { current: string } }) => void>();
   const downloadsRequests: DownloadRequest[] = [];
   const notifications: Array<{ id: string; title: string; message: string }> = [];
@@ -164,6 +167,10 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
       },
       onResponseStarted: (handler) => {
         responseStartedHandler = handler as unknown as (details: Record<string, unknown>) => void;
+        return () => undefined;
+      },
+      onBeforeRedirect: (handler) => {
+        redirectHandler = handler as unknown as (details: Record<string, unknown>) => void;
         return () => undefined;
       },
     },
@@ -266,6 +273,9 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
     },
     triggerSendHeaders: (details) => {
       sendHeadersHandler?.(details);
+    },
+    triggerOwnRedirect: (url, redirectUrl) => {
+      redirectHandler?.({ url, redirectUrl, tabId: -1, initiator: "chrome-extension://fake", type: "xmlhttprequest" });
     },
     triggerContextMenuClick: async (info, tab) => {
       for (const handler of menuClickHandlers) handler({ menuItemId: info.menuItemId }, tab);

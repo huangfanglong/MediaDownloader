@@ -67,6 +67,7 @@ import { composeContextMenuItems, MEDIA_MENU_PREFIX, type ContextMenuItem } from
 import type { BadgeCounts } from "./badge.js";
 import { BrowserSaver } from "./browser-save.js";
 import { PageContext } from "./page-context.js";
+import { MAX_REDIRECTS, Redirects } from "./redirects.js";
 import { validateDownloadPlan } from "./plan-validation.js";
 import {
   applyDownloadProgress,
@@ -74,6 +75,7 @@ import {
   interruptedDownloadName,
   reconcileRestoredSession,
   redactSessionForStorage,
+  SAVED_NOTICES,
   type DownloadedRecord,
   type DownloadingEntry,
   type NotificationRecord,
@@ -81,7 +83,7 @@ import {
 } from "./session-state.js";
 import { reportFinished } from "./download-report.js";
 import { applySettingsCommand, decodeMaybe } from "./settings-commands.js";
-import { collectTabMeta } from "./tab-meta.js";
+import { collectTabMeta, renameTabMeta } from "./tab-meta.js";
 import { TabPreviews } from "./tab-previews.js";
 import { Toolbar } from "./toolbar.js";
 import { createWorkerChannel, WorkerClient, workerErrorMessage } from "./worker-client.js";
@@ -145,6 +147,7 @@ export class MediaDownloaderService {
   private readonly saver: BrowserSaver;
   private readonly pageContext: PageContext;
   private readonly relay: WorkerRelay;
+  private readonly redirects: Redirects;
   private readonly toolbar: Toolbar;
   private readonly enriching = new Set<string>();
   private readonly headerReplay: HeaderReplay;
@@ -171,6 +174,8 @@ export class MediaDownloaderService {
   private keepAliveTimer?: ReturnType<typeof setInterval>;
   /** URLs the browser actually requested per tab (for safe manifest auto-enrichment). */
   private readonly observedRequests = new Map<number, Set<string>>();
+  /** Pages each tab has left behind; tells an answer about the current page from a late one. */
+  private readonly pageVisits = new Map<number, number>();
   /** Exact encoded payload last handed to the panel; identical content is not re-sent. */
   private lastSnapshotSignature = "";
   /** Per-page-load panel nonce; a new panel must be answered even when nothing changed. */
@@ -205,6 +210,7 @@ export class MediaDownloaderService {
       languages: this.settings.preferred_audio_languages,
     }));
     this.tabHealing = new TabHealing(this.gateway);
+    this.redirects = new Redirects(this.gateway.runtime.getUrl("/").replace(/\/$/u, ""));
     this.saver = new BrowserSaver(this.gateway);
     this.toolbar = new Toolbar(this.gateway, () => this.contextMenuItems());
     this.pageContext = new PageContext({
@@ -555,17 +561,19 @@ export class MediaDownloaderService {
         },
         responseExtra,
       );
+    this.disposers.push(
+      this.gateway.webRequest.onBeforeRedirect((details) => this.redirects.note(details), {
+        urls: ["<all_urls>"],
+        types: ["xmlhttprequest"],
+      }),
+    );
   }
 
   private subscribeTabs(): void {
     this.disposers.push(
       this.gateway.tabs.onRemoved((tabId) => {
         void this.ready.then(() => {
-          this.engine.clearTab(tabId);
-          this.focusByTab.delete(tabId);
-          this.previews.clear(tabId);
-          this.observedRequests.delete(tabId);
-          this.session.discovered.delete(tabId);
+          this.forgetPage(tabId);
           if (this.session.current_win_tab.tab_id === tabId) this.session.current_win_tab = {};
           void this.publish();
         });
@@ -576,11 +584,7 @@ export class MediaDownloaderService {
         if (info.url === undefined) return;
         void this.ready.then(() => {
           // The original drops the tab's discovered media on main-frame navigation.
-          this.engine.clearTab(tabId);
-          this.focusByTab.delete(tabId);
-          this.previews.clear(tabId);
-          this.observedRequests.delete(tabId);
-          this.session.discovered.delete(tabId);
+          this.forgetPage(tabId);
           void this.publish();
         });
       }),
@@ -615,6 +619,16 @@ export class MediaDownloaderService {
         });
       }),
     );
+  }
+
+  /** Drop everything known about the page a tab was showing. */
+  private forgetPage(tabId: number): void {
+    this.engine.clearTab(tabId);
+    this.focusByTab.delete(tabId);
+    this.previews.clear(tabId);
+    this.observedRequests.delete(tabId);
+    this.session.discovered.delete(tabId);
+    this.pageVisits.set(tabId, (this.pageVisits.get(tabId) ?? 0) + 1);
   }
 
   private subscribeMessages(): void {
@@ -789,9 +803,23 @@ export class MediaDownloaderService {
   /** Remember page title, thumbnail and naming rule once per page. */
   private async ensureTabMeta(tabId: number): Promise<void> {
     if (this.session.discovered.get(tabId)?.meta) return;
-    const meta = await collectTabMeta(this.gateway, this.settings, tabId);
+    const meta = await this.resolveTabMeta(tabId);
     if (meta === undefined) return;
     this.session.discovered.set(tabId, { media: new Map(this.engine.mediaForTab(tabId)), meta });
+  }
+
+  /**
+   * Ask a page for its details. They come back with the settings that are in force by then, and not
+   * at all when the tab has moved on: both can change while the page is being asked.
+   */
+  private async resolveTabMeta(tabId: number): Promise<TabMeta | undefined> {
+    const page = this.pageVisits.get(tabId);
+    for (;;) {
+      const settings = this.settings;
+      const meta = await collectTabMeta(this.gateway, settings, tabId);
+      if (this.pageVisits.get(tabId) !== page) return undefined;
+      if (this.settings === settings) return meta;
+    }
   }
 
   /**
@@ -944,9 +972,7 @@ export class MediaDownloaderService {
         case MSG.contentToService.ClearCompleted:
           this.session.transient_history = [];
           for (const [id, notification] of this.session.notifications) {
-            if (notification.type === "download_success") {
-              this.session.notifications.delete(id);
-            }
+            if (SAVED_NOTICES.has(notification.type)) this.session.notifications.delete(id);
           }
           await this.publish();
           return;
@@ -1054,21 +1080,27 @@ export class MediaDownloaderService {
     this.settings = next;
     pruneDownloadHistory(this.settings, this.now());
     this.applyQueueCapacities();
-    // The naming rule and target folder of a page are resolved once, when its media is found.
-    const renamed =
-      next.download_directory !== previous.download_directory ||
-      next.smartnaming.source !== previous.smartnaming.source;
-    await Promise.all(
-      [...this.session.discovered].map(async ([tabId, entry]) => {
-        if (entry.meta === undefined) return;
-        entry.meta.default_action = effectiveDefaultAction(next, entry.meta.url);
-        if (!renamed) return;
-        const meta = await collectTabMeta(this.gateway, next, tabId).catch(() => undefined);
-        if (meta !== undefined) entry.meta = meta;
-      }),
-    );
+    const renamed: number[] = [];
+    for (const [tabId, { meta }] of this.session.discovered) {
+      if (meta === undefined) continue;
+      meta.default_action = effectiveDefaultAction(next, meta.url);
+      // The naming rule and target folder of a page are resolved once, when its media is found.
+      if (renameTabMeta(meta, previous, next)) renamed.push(tabId);
+    }
     await this.persistSettings();
     await this.publish();
+    // A new rule can name another page element or another kind of title. Only the page knows those,
+    // and it may be slow to answer or not answer at all, so nothing above waits for it.
+    await Promise.all(
+      renamed.map(async (tabId) => {
+        const meta = await this.resolveTabMeta(tabId).catch(() => undefined);
+        // Read the entry now: every refresh of the tab's media replaces it.
+        const entry = this.session.discovered.get(tabId);
+        if (meta === undefined || entry?.meta === undefined) return;
+        entry.meta = meta;
+        await this.publish();
+      }),
+    );
   }
 
   /**
@@ -1288,7 +1320,7 @@ export class MediaDownloaderService {
     meta: TabMeta,
     signal: AbortSignal,
   ): Promise<Result<TransferOutcome, string>> {
-    const first = await this.executeDownloadAttempt(plan, media, meta, signal);
+    const first = await this.attemptAcrossRedirects(plan, media, meta, signal);
     if (signal.aborted || first.tag === "Ok" || !/\bhttp 429\b/u.test(first.error)) return first;
 
     // A direct 429 can mean that page playback already holds the server's sole connection.
@@ -1296,9 +1328,28 @@ export class MediaDownloaderService {
     const released = await this.coordinateDirectPlayback(plan, meta.tab_id, "release");
     if (released === 0) return first;
     try {
-      return await this.executeDownloadAttempt(plan, media, meta, signal);
+      return await this.attemptAcrossRedirects(plan, media, meta, signal);
     } finally {
       await this.coordinateDirectPlayback(plan, meta.tab_id, "restore");
+    }
+  }
+
+  /** Run an attempt, and repeat it at the next address for as long as servers redirect it. */
+  private async attemptAcrossRedirects(
+    plan: DownloadPlan,
+    media: MediaItem,
+    meta: TabMeta,
+    signal: AbortSignal,
+  ): Promise<Result<TransferOutcome, string>> {
+    let current = plan;
+    for (let hop = 0; ; hop += 1) {
+      const result = await this.executeDownloadAttempt(current, media, meta, signal);
+      if (result.tag === "Ok" || signal.aborted) return result;
+      const step = await this.redirects.after(current);
+      if (step.kind === "none") return result;
+      if (step.kind === "refused") return { tag: "Err", error: step.error };
+      if (hop >= MAX_REDIRECTS) return { tag: "Err", error: "The server redirected too many times" };
+      current = step.plan;
     }
   }
 

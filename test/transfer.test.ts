@@ -444,19 +444,6 @@ describe("fetchBytes (E12)", () => {
     );
   });
 
-  it("refuses the address a redirect ended at before reading its body", async () => {
-    let reads = 0;
-    const response = {
-      status: 200,
-      ok: true,
-      url: "http://192.168.0.1/admin",
-      body: { getReader: () => ({ read: async () => ((reads += 1), { done: true }), cancel: async () => undefined }) },
-    };
-    const result = await fetchBytes(fakeFetch(response), "https://x/", {}, { acceptUrl: () => false });
-    expect(result.tag).toBe("Err");
-    expect(reads).toBe(0);
-  });
-
   it("passes chunks to a sink without concatenating them", async () => {
     const chunks: Uint8Array[] = [];
     const result = await fetchBytes(

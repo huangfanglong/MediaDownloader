@@ -128,11 +128,14 @@ describe("incoming panel snapshot validation", () => {
   it("keeps the newest notifications and disables DRM rows with a clear reason", () => {
     const built = buildPanelSnapshot({
       media: [media({ has_drm: true })],
-      downloading: new Map([["d1", { status: "downloading", bitrate: 0, media: { hash: "media_hash_1" } }]]),
+      downloading: new Map([
+        ["d1", { status: "downloading", bitrate: 0, media: { hash: "media_hash_1" }, meta: { tab_id: 7 } }],
+      ]),
       notifications: new Map([["n1", { type: "download_error", has_drm: true }]]),
     });
     expect(built.media[0]?.download_disabled_reason).toBe("Protected media cannot be downloaded");
-    expect(built.downloading[0]?.media_hash).toBe("media_hash_1");
+    expect(built.downloading[0]).toMatchObject({ media_hash: "media_hash_1", tab_id: 7 });
+    expect(decodePanelSnapshot(encode(built))?.downloading[0]?.tab_id).toBe(7);
     expect(built.notifications[0]?.type).toBe("download_with_drm_failed");
     const decoded = decodePanelSnapshot(
       encode({
