@@ -122,6 +122,8 @@ export class HeaderReplay {
   constructor(
     private readonly network: NetworkGateway,
     private readonly now: () => number,
+    /** `chrome.runtime.id`; limits the rules to requests this extension makes itself. */
+    private readonly extensionId?: string,
   ) {}
 
   remember(
@@ -191,12 +193,9 @@ export class HeaderReplay {
       const pairs = captured.headers.map((header) => [header.name, header.value ?? ""] as [string, string]);
       for (const [name, value] of sanitizeReplayHeaders(pairs)) merged.set(name, value);
     }
-    // Extension-worker requests have no tab id, so browser-wide rules must not replay cookies.
-    const hadCookie = merged.has("cookie");
+    // Captured cookies are never replayed: the download request already sends the browser's own
+    // cookie jar, and a captured Cookie header can be stale by the time a segment is fetched.
     merged.delete("cookie");
-    if (hadCookie) {
-      console.info("[media-downloader] skipped Cookie DNR replay (worker requests cannot be tab-scoped)");
-    }
     const replayedNames = new Set(merged.keys());
 
     // Page-context headers must be replayed on every request for the media host, not only on the
@@ -223,8 +222,10 @@ export class HeaderReplay {
     }
 
     const rules: DnrRule[] = [];
+    const scope = this.extensionId === undefined ? {} : { initiatorDomain: this.extensionId };
     if (merged.keys().next().done !== true) {
       const rule = buildDnrRule({
+        ...scope,
         id: this.newRuleId(rules),
         exactUrl: `${plan.url.origin}${plan.url.pathname}${plan.url.search}`,
         headers: merged,
@@ -234,6 +235,7 @@ export class HeaderReplay {
     for (const entry of contexts) {
       rules.push(
         buildDnrRule({
+          ...scope,
           id: this.newRuleId(rules),
           origin: entry.origin,
           headers: entry.headers,

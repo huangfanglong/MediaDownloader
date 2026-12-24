@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchRanged, isRangeBoundCdn, RANGE_CHUNK_BYTES } from "../src/transfer/ranged.js";
 import { DownloadWorker } from "../src/extension/download-worker.js";
-import { Channel } from "../src/protocol/channels.js";
 import type { FetchLike } from "../src/transfer/fetch.js";
 import type { DownloadPlan } from "../src/core/types.js";
 import type { BroadcastChannelLike } from "../src/extension/gateways.js";

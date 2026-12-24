@@ -156,6 +156,12 @@ export interface ScriptingGateway {
     args: unknown[],
     options?: { world?: "MAIN" | "ISOLATED"; injectImmediately?: boolean; frameIds?: number[] },
   ): Promise<Result | undefined>;
+  /** Runs a function in every frame of a tab (ISOLATED world) and returns each frame's result. */
+  executeInAllFrames<Result>(
+    tabId: number,
+    func: (...args: never[]) => Result,
+    args: unknown[],
+  ): Promise<Array<Result | undefined>>;
   /** Injects packaged scripts into a tab (used to heal tabs opened before an extension reload). */
   executeFilesInTab(
     tabId: number,

@@ -11,6 +11,7 @@ import {
   VIDEO_EXTENSIONS,
   codecToDemuxer,
   containerToMuxer,
+  directAudioExtension,
   extensionFromUrl,
   isAudioExtension,
   isBlockedInitiatorHost,
@@ -32,7 +33,6 @@ import {
   HLS_URL_PATTERN,
   INITIATOR_SUPPRESSION_THRESHOLD_BYTES,
   MPD_EXTENSION_PATTERN,
-  SAME_TYPE_ITEM_CAP,
   SEND_HEADERS_TTL_MS,
   SMALL_FILE_THRESHOLD_BYTES,
 } from "../src/discovery/engine.js";
@@ -47,7 +47,6 @@ import {
   FIXTURE_MEDIA_EXTENSIONS,
   FIXTURE_MIME_DEMUXER_ROWS,
   FIXTURE_REGEXES,
-  FIXTURE_SAME_TYPE_ITEM_CAP,
   FIXTURE_SEND_HEADERS_TTL_MS,
   FIXTURE_SMALL_FILE_THRESHOLD_BYTES,
   FIXTURE_VIDEO_CODEC_ROWS,
@@ -100,7 +99,6 @@ describe("classification tables are verbatim recoveries", () => {
     expect(SEND_HEADERS_TTL_MS).toBe(FIXTURE_SEND_HEADERS_TTL_MS);
     expect(SMALL_FILE_THRESHOLD_BYTES).toBe(FIXTURE_SMALL_FILE_THRESHOLD_BYTES);
     expect(INITIATOR_SUPPRESSION_THRESHOLD_BYTES).toBe(FIXTURE_INITIATOR_SUPPRESSION_THRESHOLD_BYTES);
-    expect(SAME_TYPE_ITEM_CAP).toBe(FIXTURE_SAME_TYPE_ITEM_CAP);
     expect(FIFO_DISCOVERED_ITEM_CAP).toBe(FIXTURE_FIFO_DISCOVERED_ITEM_CAP);
   });
 
@@ -138,6 +136,17 @@ describe("mimeToDemuxer (original Pf, D20)", () => {
     ["video/quicktime", undefined], ["text/html", undefined], ["", undefined], [undefined, undefined],
   ])("maps %j to %j", (contentType, expected) => {
     expect(mimeToDemuxer(contentType)).toBe(expected);
+  });
+});
+
+describe("directly served audio", () => {
+  it("is offered as what it is, not as what the original would have made of it", () => {
+    const named = (type: string, url: string): string | undefined => directAudioExtension(type, new URL(url));
+    expect(named("audio/aac", "https://radio.test/stream")).toBe("aac");
+    expect(named("audio/ogg; codecs=opus", "https://cdn.test/talk")).toBe("ogg");
+    expect(named("audio/mpeg", "https://cdn.test/song.mp3")).toBe("mp3");
+    expect(named("audio/mp4", "https://cdn.test/talk.mp4")).toBe("m4a");
+    expect(named("video/mp4", "https://cdn.test/film.mp4")).toBeUndefined();
   });
 });
 

@@ -20,7 +20,6 @@ import {
   otherError,
   timeoutError,
   tooLargeError,
-  type RetryError,
 } from "../src/transfer/retry.js";
 import {
   FORBIDDEN_HEADERS,
@@ -357,10 +356,21 @@ describe("declarativeNetRequest rules (E28)", () => {
           },
         ],
       },
+      // Deviation from the recovered shape: only requests without a tab (the download worker).
       condition: {
         urlFilter: "|https://cdn.example/media/*",
         resourceTypes: ["xmlhttprequest"],
+        tabIds: [-1],
       },
+    });
+  });
+
+  it("never matches requests of a page, and only this extension's when its id is known", () => {
+    const input = { id: 1, origin: "https://bank.test", headers: new Headers([["origin", "https://bank.test"]]) };
+    expect(buildDnrRule(input).condition.tabIds).toEqual([-1]);
+    expect(buildDnrRule({ ...input, initiatorDomain: "abcdef" }).condition).toMatchObject({
+      tabIds: [-1],
+      initiatorDomains: ["abcdef"],
     });
   });
 
@@ -417,8 +427,34 @@ describe("fetchBytes (E12)", () => {
       { onBytes: (fetched, total) => progress.push([fetched, total]) },
     );
 
-    expect(result).toEqual(ok({ bytes: bytes(1, 2, 3), status: 200, headers: response.headers }));
+    expect(result).toEqual(
+      ok({ bytes: bytes(1, 2, 3), status: 200, headers: response.headers, totalBytes: 3 }),
+    );
     expect(progress).toEqual([[2, 3], [3, 3]]);
+  });
+
+  it("can stop after the start of a body and reports the declared size", async () => {
+    const response = {
+      ...chunkedBody([bytes(1, 2), bytes(3), bytes(4)]),
+      headers: new Headers({ "content-length": "4" }),
+    };
+    const result = await fetchBytes(fakeFetch(response), "https://x/", {}, { stopAfterBytes: 3 });
+    expect(result).toEqual(
+      ok({ bytes: bytes(1, 2, 3), status: 200, headers: response.headers, totalBytes: 4, truncated: true }),
+    );
+  });
+
+  it("refuses the address a redirect ended at before reading its body", async () => {
+    let reads = 0;
+    const response = {
+      status: 200,
+      ok: true,
+      url: "http://192.168.0.1/admin",
+      body: { getReader: () => ({ read: async () => ((reads += 1), { done: true }), cancel: async () => undefined }) },
+    };
+    const result = await fetchBytes(fakeFetch(response), "https://x/", {}, { acceptUrl: () => false });
+    expect(result.tag).toBe("Err");
+    expect(reads).toBe(0);
   });
 
   it("passes chunks to a sink without concatenating them", async () => {
@@ -1039,6 +1075,7 @@ describe("exact DNR replay filters (P1 hardening)", () => {
     expect(rule.condition).toEqual({
       regexFilter: "^https://cdn\\.example/media\\?a=1&path=\\*\\^\\?\\(\\)\\[\\]\\{\\}$",
       resourceTypes: ["xmlhttprequest"],
+      tabIds: [-1],
     });
     expect((rule.condition as { urlFilter?: string }).urlFilter).toBeUndefined();
   });
@@ -1058,6 +1095,7 @@ describe("exact DNR replay filters (P1 hardening)", () => {
     expect(rule.condition).toEqual({
       regexFilter: "^https://v4\\.tulipvid\\.net(?:/|$)",
       resourceTypes: ["xmlhttprequest"],
+      tabIds: [-1],
     });
   });
 
@@ -1066,14 +1104,17 @@ describe("exact DNR replay filters (P1 hardening)", () => {
       id: 11,
       exactUrl: "https://cdn.test/seg.ts?token=a&b=*",
       origin: "https://site.test",
+      tabId: 7,
     });
     expect(rule.condition).toEqual({
       regexFilter: "^https://cdn\\.test/seg\\.ts\\?token=a&b=\\*$",
       resourceTypes: ["xmlhttprequest"],
+      tabIds: [7],
     });
     expect(rule.action.responseHeaders).toEqual([
       { operation: "set", header: "access-control-allow-origin", value: "https://site.test" },
       { operation: "set", header: "access-control-allow-credentials", value: "true" },
+      { operation: "set", header: "access-control-expose-headers", value: "content-range, content-length" },
     ]);
   });
 });

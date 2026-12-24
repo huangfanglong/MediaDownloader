@@ -1,0 +1,291 @@
+/**
+ * Downloads whose bytes the download worker does not fetch itself.
+ *
+ * Some hosts refuse the offscreen worker but answer this service worker (bounded ranges) or the
+ * page. In both cases somebody else reads the media and streams it into the worker, which only
+ * stages it.
+ */
+import type { DownloadPlan, DownloadProgress, TransferOutcome } from "../core/types.js";
+import { IN_PROGRESS_PERCENT_MAX, percentFromBytes } from "../core/progress.js";
+import type { Result } from "../core/option.js";
+import { Channel } from "../protocol/channels.js";
+import { RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
+import { fetchBytes, headersForPlan, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
+import { checkRangeResponse } from "../transfer/range-integrity.js";
+import { declaredSize } from "../transfer/ranged.js";
+import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import type { BrowserGateway, Envelope } from "./gateways.js";
+import { workerErrorMessage, type WorkerClient } from "./worker-client.js";
+
+export interface WorkerRelayDeps {
+  runtime: Pick<BrowserGateway["runtime"], "sendToTab">;
+  worker: WorkerClient;
+  fetchImpl: FetchLike;
+  onProgress: (downloadId: string, progress: DownloadProgress) => void;
+}
+
+/** Messages a page sends while it streams; each is answered with a verdict. */
+const RELAY_STREAM_MESSAGES: ReadonlySet<string> = new Set([
+  RELAY_MESSAGES.MediaStreamChunk,
+  RELAY_MESSAGES.MediaStreamEnd,
+  RELAY_MESSAGES.MediaStreamError,
+]);
+
+export const isRelayStreamMessage = (name: string | undefined): boolean =>
+  name !== undefined && RELAY_STREAM_MESSAGES.has(name);
+
+export class WorkerRelay {
+  /** Page request id -> the download it feeds and the frame that may feed it. */
+  private readonly requests = new Map<
+    string,
+    { downloadId: string; tabId?: number; frameId?: number }
+  >();
+
+  constructor(private readonly deps: WorkerRelayDeps) {}
+
+  /**
+   * Take one message of a page's stream. True means its content was consumed; a producer stops when
+   * it is not (unknown or ended request, another tab or frame, malformed data).
+   */
+  accept(envelope: Envelope, sender: { tab?: { id?: number }; frameId?: number }): boolean {
+    const payload = envelope.msg.data as
+      | { request_id?: unknown; data?: unknown; total?: unknown; error?: unknown }
+      | undefined;
+    if (typeof payload?.request_id !== "string") return false;
+    const request = this.requests.get(payload.request_id);
+    if (
+      request === undefined ||
+      (request.tabId !== undefined && request.tabId !== sender.tab?.id) ||
+      (request.frameId !== undefined && request.frameId !== (sender.frameId ?? 0))
+    ) {
+      return false;
+    }
+    const { worker } = this.deps;
+    switch (envelope.msg.name) {
+      case RELAY_MESSAGES.MediaStreamChunk: {
+        if (typeof payload.data !== "string") return false;
+        const { total } = payload;
+        worker.sendRelayChunk(
+          request.downloadId,
+          base64ToBytes(payload.data),
+          typeof total === "number" && Number.isFinite(total) && total > 0 ? total : undefined,
+        );
+        return true;
+      }
+      case RELAY_MESSAGES.MediaStreamEnd:
+        worker.endRelay(request.downloadId);
+        return true;
+      case RELAY_MESSAGES.MediaStreamError:
+        console.warn("[media-downloader] page relay failed", payload.error);
+        this.requests.delete(payload.request_id);
+        worker.abortRelay(request.downloadId);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** Close every page relay feeding this download; the producer is rejected on its next chunk. */
+  stop(downloadId: string): void {
+    for (const [requestId, entry] of [...this.requests]) {
+      if (entry.downloadId !== downloadId) continue;
+      this.requests.delete(requestId);
+      this.deps.worker.abortRelay(downloadId);
+    }
+  }
+
+  /**
+   * Ask the content script to fetch the media in the page context and stream it to the worker.
+   * Used when the CDN rejects extension-initiated requests (live YouTube 403).
+   */
+  async fetchInPage(
+    plan: DownloadPlan,
+    tabId: number,
+    frameId: number,
+  ): Promise<Result<TransferOutcome, string>> {
+    if (!isPageRelayEligible(plan)) {
+      return { tag: "Err", error: "page relay supports only single-source progressive downloads" };
+    }
+    const requestId = crypto.randomUUID();
+    this.requests.set(requestId, {
+      downloadId: plan.download_id,
+      tabId,
+      frameId,
+    });
+    let completion: Promise<TransferOutcome>;
+    try {
+      completion = (
+        await this.open(plan, (progress) =>
+          this.deps.onProgress(plan.download_id, progress),
+        )
+      ).completion;
+    } catch (error) {
+      this.requests.delete(requestId);
+      return { tag: "Err", error: workerErrorMessage(error) };
+    }
+    completion.catch(() => undefined);
+    const timer = setTimeout(() => {
+      console.warn("[media-downloader] page relay timed out");
+      this.requests.delete(requestId);
+      this.deps.worker.cancel(plan.download_id);
+      this.deps.worker.abortRelay(plan.download_id);
+    }, 30 * 60 * 1000);
+    try {
+      await this.deps.runtime.sendToTab(
+        tabId,
+        {
+          msg: {
+            name: RELAY_MESSAGES.MediaStreamRequest,
+            data: { request_id: requestId, url: plan.url.href },
+          },
+          channel: Channel.FromServiceToInjected,
+        },
+        { frameId },
+      );
+      const outcome = await completion;
+      return { tag: "Ok", value: outcome };
+    } catch (error) {
+      this.deps.worker.cancel(plan.download_id);
+      this.deps.worker.abortRelay(plan.download_id);
+      return { tag: "Err", error: workerErrorMessage(error) };
+    } finally {
+      clearTimeout(timer);
+      this.requests.delete(requestId);
+    }
+  }
+
+  /**
+   * Download a signed googlevideo URL with bounded range requests **from the service worker** and
+   * stream the bytes into the download worker for staging.
+   *
+   * Live E2E: the same URL returns 206 from the service worker / extension pages / page context,
+   * but 403 when fetched by the offscreen worker for the real plan. The CDN accepts the
+   * service-worker request, and the worker is only needed for OPFS staging, so fetch here and
+   * reuse the existing relay protocol.
+   *
+   * The loop honours the download's abort signal: a cancel stops before the next request, the
+   * in-flight one is aborted through `fetchBytes`, and the worker relay is aborted so its staging
+   * file is removed immediately instead of after the whole object has been fetched.
+   */
+  async fetchInRanges(
+    plan: DownloadPlan,
+    signal: AbortSignal,
+  ): Promise<Result<TransferOutcome, string>> {
+    let completion: Promise<TransferOutcome>;
+    try {
+      completion = (await this.open(plan)).completion;
+    } catch (error) {
+      return { tag: "Err", error: workerErrorMessage(error) };
+    }
+    completion.catch(() => undefined);
+    const chunkSize = 2 * 1024 * 1024;
+    const total = declaredSize(plan.url);
+    const captureOrigin =
+      plan.headers_origin !== undefined && plan.headers_origin !== ""
+        ? plan.headers_origin
+        : plan.url.origin;
+    const scopedHeaders = scopedHeadersFor(plan.url.href, captureOrigin, headersForPlan(plan.headers));
+    let offset = 0;
+    let finished = false;
+    try {
+      for (let attempt = 0; attempt < 20000; attempt += 1) {
+        if (signal.aborted) return { tag: "Err", error: "user_abort" };
+        if (total !== undefined && offset >= total) break;
+        const end = offset + chunkSize - 1;
+        const fetched = await fetchBytes(
+          this.deps.fetchImpl,
+          plan.url.href,
+          { headers: scopedHeaders, range: `bytes=${offset}-${end}` },
+          // A later chunk can never legitimately exceed the requested range, so cap what is read
+          // into memory before the integrity check can reject it.
+          { signal, redirect: "error", ...(offset > 0 ? { maxBytes: chunkSize } : {}) },
+        );
+        if (fetched.tag === "Err") {
+          // An abort is the user cancelling, not a CDN failure; report it structurally so the
+          // caller does not retry it through the page relay.
+          if (fetched.error.kind === "aborted" || signal.aborted) {
+            return { tag: "Err", error: "user_abort" };
+          }
+          const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
+          return {
+            tag: "Err",
+            error: `${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"} range=${offset}-${end} headers=[${[...scopedHeaders.keys()].join(",")}] (${plan.url.href})`,
+          };
+        }
+        const bytes = fetched.value.bytes;
+        if (bytes.byteLength === 0) break;
+        // Do not hand the worker another chunk once the cancel landed mid-fetch.
+        if (signal.aborted) return { tag: "Err", error: "user_abort" };
+        // A repeated or misaddressed body would be staged into a corrupt file and reported as a
+        // finished download, so reject it before it reaches the relay.
+        const verdict = checkRangeResponse({
+          requestedOffset: offset,
+          requestedLength: chunkSize,
+          status: fetched.value.status,
+          bodyLength: bytes.byteLength,
+          contentRange: fetched.value.headers?.get("content-range") ?? null,
+          ...(total === undefined ? {} : { declaredTotal: total }),
+        });
+        if (verdict.tag === "Err") {
+          return { tag: "Err", error: `range response rejected: ${verdict.reason}` };
+        }
+        this.deps.worker.sendRelayChunk(plan.download_id, bytes, total);
+        offset += bytes.byteLength;
+        if (total !== undefined) {
+          // The panel renders 0..100; keep the last chunk at 99 so it cannot claim completion
+          // before the file is saved (core/progress.ts documents the unit).
+          const percent = percentFromBytes(offset, total, IN_PROGRESS_PERCENT_MAX);
+          this.deps.onProgress(plan.download_id, {
+            status: "downloading",
+            fetched_bytes_count: offset,
+            ...(percent !== undefined ? { percent: { is_known: true, value: percent } } : {}),
+          });
+        }
+        if (verdict.kind === "whole-object") break;
+        if (bytes.byteLength < chunkSize) break;
+      }
+      if (signal.aborted) return { tag: "Err", error: "user_abort" };
+      // Never report success for fewer bytes than the URL advertised: a lying/shrunken object
+      // would otherwise be saved as a silently truncated file.
+      if (total !== undefined && offset < total) {
+        return { tag: "Err", error: `ranged transfer ended early: ${offset} of ${total} bytes` };
+      }
+      this.deps.worker.endRelay(plan.download_id);
+      finished = true;
+      const outcome = await completion;
+      return { tag: "Ok", value: outcome };
+    } catch (error) {
+      return { tag: "Err", error: workerErrorMessage(error) };
+    } finally {
+      if (!finished) {
+        this.deps.worker.cancel(plan.download_id);
+        this.deps.worker.abortRelay(plan.download_id);
+      }
+    }
+  }
+
+  /** Start a worker relay only after the worker exists and has received relay_start. */
+  private async open(
+    plan: DownloadPlan,
+    onProgress?: (progress: DownloadProgress) => void,
+  ): Promise<{ completion: Promise<TransferOutcome> }> {
+    const worker = this.deps.worker as WorkerClient & {
+      openStreamDownload?: (
+        plan: DownloadPlan,
+        onProgress?: (progress: DownloadProgress) => void,
+      ) => Promise<{ completion: Promise<TransferOutcome> }>;
+    };
+    if (typeof worker.openStreamDownload === "function") {
+      return worker.openStreamDownload(plan, onProgress);
+    }
+    return { completion: this.deps.worker.streamDownload(plan, onProgress) };
+  }
+}
+
+/** Decode a relay chunk (base64 from the content script). */
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}

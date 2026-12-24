@@ -8,7 +8,7 @@
  */
 import type { PanelDownloadRow, PanelNotificationRow } from "./panel-snapshot.js";
 
-export type StatusTone = "idle" | "progress" | "success" | "error";
+export type StatusTone = "idle" | "progress" | "success" | "warning" | "error";
 
 export interface StatusPresentation {
   tone: StatusTone;
@@ -27,6 +27,8 @@ const DOWNLOAD_LABELS: Record<string, { label: string; detail: string }> = {
 const NOTIFICATION_LABELS: Record<string, string> = {
   download_complete: "Download complete",
   download_success: "Download complete",
+  download_incomplete: "Saved, but parts are missing",
+  download_live_part: "Saved part of a live stream",
   download_error: "Download failed",
   download_interrupted: "Download interrupted",
   download_with_drm_failed: "Protected media cannot be downloaded",
@@ -69,7 +71,11 @@ const downloadPresentation = (downloads: readonly PanelDownloadRow[]): StatusPre
   const first = downloads[0];
   if (first === undefined) return { tone: "idle", label: "Ready" };
 
-  const progressEntry = downloads.find((entry) => entry.status !== "queuing" && validPercent(entry.percent) !== undefined);
+  // The percentage counts downloaded bytes. A file that is being merged or converted has stopped
+  // counting, and showing its last value ("0% complete" for a fast download) looks like a hang.
+  const progressEntry = downloads.find(
+    (entry) => !["queuing", "finalizing"].includes(entry.status) && validPercent(entry.percent) !== undefined,
+  );
   const percent = validPercent(progressEntry?.percent);
   const bytesEntry = downloads.find(
     (entry) => entry.status === "downloading" && formatBytes(entry.fetched_bytes_count) !== undefined,
@@ -98,7 +104,9 @@ const notificationPresentation = (notification: PanelNotificationRow | undefined
   if (notification === undefined) return undefined;
   const type = notification.type.toLowerCase();
   const label = NOTIFICATION_LABELS[type] ?? humanize(notification.type);
-  const tone: StatusTone = /(error|fail|interrupt|drm|limit|blocked|unavailable|no_youtube)/u.test(type)
+  const tone: StatusTone = /(incomplete|live_part)/u.test(type)
+    ? "warning"
+    : /(error|fail|interrupt|drm|limit|blocked|unavailable|no_youtube)/u.test(type)
     ? "error"
     : /(complete|success|saved)/u.test(type)
       ? "success"

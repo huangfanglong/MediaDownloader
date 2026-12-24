@@ -18,7 +18,7 @@
  * through `normalizeSubdir` so a path Chrome would refuse cannot reach a plan.
  */
 import { err, ok, type Result } from "../core/option.js";
-import type { DownloadPlan, MediaItem, TabMeta } from "../core/types.js";
+import type { DownloadPlan, MediaItem, PlaylistEntry, TabMeta } from "../core/types.js";
 import { renderBasename } from "../naming/render.js";
 import { normalizeSubdir } from "../naming/safe-path.js";
 import { declaredSize } from "../transfer/declared-size.js";
@@ -41,8 +41,8 @@ export interface BuildPlanInput {
   preferredEntry?: number;
   /**
    * Audio strategy/languages are consumed during discovery (the shipped `Lm` rendition choice,
-   * F13); plan assembly receives an already-resolved `av.audio` URL and keeps the fields only so
-   * the caller can pass one settings object. They are intentionally unused here.
+   * F13), which hands over an already-resolved `av.audio` URL. An HLS URL that discovery could not
+   * resolve carries them on to the worker, which then makes the same choice.
    */
   preferredAudioStrategy: "original" | "user_language";
   preferredAudioLanguages: Set<string>;
@@ -92,6 +92,38 @@ function planBase(input: BuildPlanInput, downloadIdFactory: () => string): PlanB
     cache: input.media.cache,
     carry_get_params: input.carryGetParams ?? false,
   };
+}
+
+/**
+ * F33/F30: the js-fetch branch needs a known container demuxer with byte-range support, or an flv
+ * whose size is unknown (Zv, svc:9945-9952).
+ */
+const canJsFetch = (media: MediaItem, entry: PlaylistEntry): boolean =>
+  (media.libav_demuxer !== undefined &&
+    VIDEO_CONTAINERS.has(media.libav_demuxer) &&
+    media.supports_byte_ranges === true) ||
+  (media.extension === "flv" && entry.size === undefined);
+
+/**
+ * Container a row is saved in when no format is asked for; undefined when that is simply the
+ * file's own. The panel shows it, so it has to follow the plans below and what the worker makes of
+ * them: merged tracks get the planned container, an MPEG-TS stream keeps its own unless the user
+ * prefers MKV.
+ */
+export function autoContainer(
+  media: MediaItem,
+  entry: PlaylistEntry,
+  preferredAvMuxer: "mp4" | "mkv",
+): string | undefined {
+  if (media.type === "m3u8" || media.type === "m3u8_playlist") {
+    if (entry.av?.video === false) return "mp3";
+    const planned = extensionForDemuxer(entry.demuxer, preferredAvMuxer);
+    const isMerged = entry.av?.audio !== undefined && entry.av.audio !== false;
+    return isMerged || planned === "mkv" ? planned : media.extension;
+  }
+  return media.type === "http_playlist" && preferredAvMuxer === "mkv" && canJsFetch(media, entry)
+    ? "mkv"
+    : undefined;
 }
 
 /**
@@ -147,6 +179,15 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
 
     return ok<DownloadPlan>({
       ...base,
+      ...(media.type === "m3u8"
+        ? {
+            ...(input.preferredQuality === undefined ? {} : { preferred_height: input.preferredQuality }),
+            audio_preference: {
+              strategy: input.preferredAudioStrategy,
+              languages: [...input.preferredAudioLanguages],
+            },
+          }
+        : {}),
       will_use_jsfetch: isDash ? true : !base.carry_get_params, // F7
       strategy,
       url: choice.value.url,
@@ -162,22 +203,12 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
   }
 
   if (media.type === "http_playlist") {
-    const entry =
-      media.playlist?.[
-        typeof input.preferredEntry === "number" && Number.isInteger(input.preferredEntry) && input.preferredEntry >= 0
-          ? input.preferredEntry
-          : 0
-      ] ?? media.playlist?.[0];
+    const entry = selectPlaylistEntry(media, input.preferredQuality)?.entry;
     const video = entry?.av?.video;
     if (entry === undefined || video === undefined || video === false) {
       return err("http media item is missing its video URL");
     }
-    // F33/F30: the js-fetch branch needs a known container demuxer with byte-range support,
-    // or an flv whose size is unknown (Zv, svc:9945-9952).
     const libavDemuxer = media.libav_demuxer;
-    const canJsFetch =
-      (libavDemuxer !== undefined && VIDEO_CONTAINERS.has(libavDemuxer) && media.supports_byte_ranges === true) ||
-      (media.extension === "flv" && entry.size === undefined);
 
     if (input.audioOnly) {
       return ok<DownloadPlan>({
@@ -212,7 +243,7 @@ export function buildPlan(input: BuildPlanInput): Result<DownloadPlan, string> {
       : undefined;
     const sizeField = videoSize === undefined ? {} : { size: videoSize };
     const audioSizeField = audioSize === undefined ? {} : { audio_content_length: audioSize };
-    if (canJsFetch) {
+    if (canJsFetch(media, entry)) {
       const audio = entry.av?.audio;
       if (audio !== undefined && audio !== false) {
         return ok<DownloadPlan>({

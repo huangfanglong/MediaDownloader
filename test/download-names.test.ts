@@ -38,6 +38,22 @@ describe("pending download names", () => {
     expect(pending.size).toBe(1);
   });
 
+  it("never gives a name to a download whose address it does not know", () => {
+    const pending = new PendingDownloadNames();
+    pending.addUrl("blob:ours", "Ours.mp4");
+    // Another download of this extension, for example one the user restarted.
+    expect(pending.resolve({ url: "blob:other", byExtensionId: true, filename: "x" })).toBeUndefined();
+    expect(pending.resolve({ url: "blob:ours", byExtensionId: true, filename: "x" })).toBe("Ours.mp4");
+  });
+
+  it("keeps no name back when the filename event came before the download id", () => {
+    const pending = new PendingDownloadNames();
+    pending.addUrl("blob:first", "First.mp4");
+    expect(pending.resolve({ id: 1, url: "blob:first", byExtensionId: true, filename: "x" })).toBe("First.mp4");
+    pending.addId(1, "First.mp4", "blob:first");
+    expect(pending.size).toBe(0);
+  });
+
   it("drops pending names for downloads that never started and stays bounded", () => {
     const pending = new PendingDownloadNames();
     pending.addUrl("blob:failed", "Failed.mp4");

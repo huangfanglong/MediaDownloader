@@ -160,10 +160,11 @@ describe("end-to-end: sniff → playlist → plan → transfer → save", () => 
       return baseFetch(url, init);
     };
     const gateway = createFakeGateway("https://site.test/watch", entries);
-    const scripting = vi.spyOn(gateway.scripting, "executeInTab").mockImplementation(
-      async (_tabId, _func, _args, options) =>
-        (options?.world === "MAIN" ? 1 : { title: "Test Page", thumbnail: undefined }) as never,
-    );
+    // Two frames, one of which plays the file.
+    const scripting = vi
+      .spyOn(gateway.scripting, "executeInAllFrames")
+      .mockImplementation(async () => [0, 1] as never);
+    const pageWorld = vi.spyOn(gateway.scripting, "executeInTab");
     const fetchSpy = vi.fn(fetchImpl);
     const hub = new FakeChannelHub();
     const opfs = createFakeOpfs();
@@ -205,9 +206,10 @@ describe("end-to-end: sniff → playlist → plan → transfer → save", () => 
     await vi.waitFor(() => {
       expect(service.getSession().downloading.size).toBe(0);
     }, { timeout: 2_000, interval: 10 });
-    const coordinationCalls = scripting.mock.calls.filter(
-      ([, , args, options]) => options?.world === "MAIN" && args[0] === directUrl,
-    );
+    const coordinationCalls = scripting.mock.calls.filter(([, , args]) => args[0] === directUrl);
+    // The signed URL stays in the tab that reported it and out of every page's own world.
+    expect(coordinationCalls.map(([tabId]) => tabId)).toEqual([7, 7]);
+    expect(pageWorld.mock.calls.some(([, , args]) => args.includes(directUrl))).toBe(false);
     const directFetchOrders = fetchSpy.mock.calls
       .map((_, index) => index)
       .filter((index) => fetchSpy.mock.calls[index]?.[0] === directUrl)
@@ -258,13 +260,6 @@ describe("end-to-end: sniff → playlist → plan → transfer → save", () => 
   });
 
   it("saves MPEG-TS HLS without an init segment as .m2ts", async () => {
-    const harness = createHarness({
-      masterUrl: "https://cdn.test/ts/master.m3u8",
-      mediaPlaylistUrl: "https://cdn.test/ts/low/index.m3u8",
-      mediaPlaylist: tsMediaPlaylist,
-      segmentPrefix: "https://cdn.test/ts/low/",
-      segments: 2,
-    });
     // Turn the master into a single low variant so the TS playlist is selected.
     const entries = new Map<string, string | Uint8Array>([
       ["https://cdn.test/ts/master.m3u8", masterPlaylist.replace(/1920x1080[\s\S]*$/u, "")],

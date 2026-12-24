@@ -25,6 +25,31 @@ npm run build      # compile TS -> dist/extension + copy manifest/panel assets
 ### Option 2
 0. Go to `Release` section and download the pre-built module instead then start with step 1 in `Option 1`.
 
+## Settings
+
+**Settings** in the panel: preferred video quality and format, a folder inside Downloads, how many
+downloads run at once, audio language, notifications, the right-click menu and file naming rules.
+
+## Limits
+
+- DASH and encrypted streams (AES-128 included) are recognised, but cannot be downloaded.
+- A live stream is saved only as far as it is available when the download starts. The panel says so
+  before and after.
+- When a few parts of a stream stay unavailable, the rest is saved and reported as "Saved, but parts
+  are missing".
+- MP4 output repackages the original video. Re-encoding, where that is not possible, is limited to
+  clips of up to 3 minutes. WebM output needs a WebM source.
+
+## Network requests
+
+There is no account and no usage reporting. Apart from downloads you start, the extension
+
+- reads the playlists that a page loads once more, with the start of one segment, to list qualities;
+- asks YouTube, Instagram and Bilibili for the formats of the video that is open, from that page;
+- fetches a public rules file for site-specific behaviour once a day from `files.downloadhelper.net`,
+  a server this project does not run. That request carries no cookies, and the file cannot switch
+  detection off.
+
 ## Layout
 
 ```

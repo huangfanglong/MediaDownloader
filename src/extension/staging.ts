@@ -125,6 +125,23 @@ export async function removeStagedFile(root: OpfsRoot, name: string): Promise<vo
   await directory.removeEntry(name).catch(() => undefined);
 }
 
+/**
+ * Remove an output whose writer was just stopped. Ending the FFmpeg worker releases its lock on
+ * the file a moment later, and a locked entry cannot be removed, so a few attempts are made.
+ */
+export async function removeAbandonedFile(root: OpfsRoot, name: string): Promise<void> {
+  const directory = await root.getDirectoryHandle(STAGING_DIRECTORY, { create: true });
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await directory.removeEntry(name);
+      return;
+    } catch (error) {
+      if ((error as { name?: string } | undefined)?.name !== "NoModificationAllowedError") return;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+}
+
 /** Remove every entry left behind by a previous service-worker lifetime. */
 export async function purgeStaging(root: OpfsRoot): Promise<number> {
   const directory = await root.getDirectoryHandle(STAGING_DIRECTORY, { create: true });

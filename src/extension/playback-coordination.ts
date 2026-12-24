@@ -1,6 +1,10 @@
 /**
  * Explicitly release a direct asset's playback connection before downloading it.
  *
+ * Both run in the extension's isolated world of the tab the download came from. The page shares the
+ * DOM with that world, so its player can be paused and restored from there, but it sees neither the
+ * media URL passed in (which can be signed) nor the saved playback state.
+ *
  * Both exported functions are serialised by chrome.scripting. Their executable bodies must remain
  * self-contained: imports and module-scope values are unavailable when Chrome invokes them.
  */

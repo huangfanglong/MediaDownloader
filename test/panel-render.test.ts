@@ -166,21 +166,33 @@ describe("panel DOM boundary", () => {
     vi.useRealTimers();
   });
 
-  it("re-enables Download after a download finishes and accepts a second click", async () => {
+  it("turns a running download's button into Cancel and back when it finishes", async () => {
     const panel = await bootPanel();
     deliver(panel, snapshot());
     const button = panel.list.querySelector("button") as HTMLButtonElement;
-    expect(button.disabled).toBe(false);
+    const sent = (name: string): unknown[] =>
+      panel.sent
+        .map((message) => (message as { msg?: { name?: string; data?: unknown } }).msg)
+        .filter((msg) => msg?.name === name)
+        .map((msg) => msg?.data);
+    expect(button.textContent).toBe("Download");
     button.click();
-    deliver(panel, snapshot({ downloading: [{ download_id: "d1", status: "downloading", media_hash: row.hash }] }));
-    expect(button.disabled).toBe(true);
+    const running = [
+      { download_id: "d1", status: "downloading", media_hash: row.hash },
+      { download_id: "other", status: "downloading", media_hash: "media_hash_2" },
+    ];
+    deliver(panel, snapshot({ downloading: running }));
+    expect(button.textContent).toBe("Cancel");
+    // The second click of a double click must not cancel what the first one started.
+    button.click();
+    expect(sent("abort_download")).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_500);
+    button.click();
+    expect(sent("abort_download")).toEqual([{ download_id: "d1" }]);
     deliver(panel, snapshot({ downloading: [], notifications: [{ type: "download_success" }] }));
-    expect(button.disabled).toBe(false);
+    expect(button.textContent).toBe("Download");
     button.click();
-    const downloads = panel.sent.filter(
-      (message) => (message as { msg?: { name?: string } })?.msg?.name === "do_download",
-    );
-    expect(downloads).toHaveLength(2);
+    expect(sent("do_download")).toHaveLength(2);
     vi.useRealTimers();
   });
 

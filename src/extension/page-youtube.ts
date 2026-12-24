@@ -14,6 +14,10 @@ interface YouTubePlayerResponse {
       height?: number;
       bitrate?: number;
       contentLength?: string | number;
+      /** Present when a video has several audio tracks (original plus dubs). */
+      audioTrack?: { id?: string; displayName?: string; audioIsDefault?: boolean };
+      /** Volume-levelled duplicate of another audio format. */
+      isDrc?: boolean;
     }>;
   };
 }
@@ -163,10 +167,17 @@ export function hintsFromYouTubePlayerResponse(json: YouTubePlayerResponse): Pag
   const direct = <Format extends { url?: string }>(formats: Format[] | undefined): Format[] =>
     (formats ?? []).filter((format) => typeof format.url === "string" && !format.url.includes("sabr=1"));
   const adaptive = direct(streaming?.adaptiveFormats);
+  // A dub can have a higher bitrate than the original, so the default track comes before quality.
+  // Videos with one track carry no `audioTrack` at all; only an explicit `false` marks a dub.
   const bestAudio = (mimePattern: RegExp) =>
     adaptive
       .filter((format) => mimePattern.test(format.mimeType ?? "") && typeof format.url === "string")
-      .sort((left, right) => (right.bitrate ?? 0) - (left.bitrate ?? 0))[0];
+      .sort(
+        (left, right) =>
+          Number(left.audioTrack?.audioIsDefault === false) - Number(right.audioTrack?.audioIsDefault === false) ||
+          Number(left.isDrc === true) - Number(right.isDrc === true) ||
+          (right.bitrate ?? 0) - (left.bitrate ?? 0),
+      )[0];
   const mp4Audio = bestAudio(/^audio\/mp4/iu);
   const webmAudio = bestAudio(/^audio\/webm/iu);
   const families = [
@@ -366,23 +377,69 @@ export async function collectYouTubeInnerTubeHints(
   return [];
 }
 
-let youTubeHintCache: { url: string; at: number; pending?: Promise<PageMediaHint[]>; hints?: PageMediaHint[] } | undefined;
-const YOUTUBE_HINT_TTL_MS = 60_000;
-const YOUTUBE_EMPTY_HINT_TTL_MS = 5_000;
-const YOUTUBE_BLOCKED_HINT_TTL_MS = 60_000;
-let youtubeLastOutcome: "empty" | "blocked" = "empty";
+interface YouTubeHintCache {
+  url: string;
+  hints: PageMediaHint[];
+  /** When the answer stops being usable and the player API may be asked again. */
+  until: number;
+  /** Consecutive attempts without formats for this page. */
+  failures: number;
+}
 
-export async function cachedYouTubeHints(pageUrl: string, fetchImpl: typeof fetch): Promise<PageMediaHint[]> {
-  const now = Date.now();
-  const emptyTtl = youtubeLastOutcome === "blocked" ? YOUTUBE_BLOCKED_HINT_TTL_MS : YOUTUBE_EMPTY_HINT_TTL_MS;
-  const ttl = youTubeHintCache?.hints !== undefined && youTubeHintCache.hints.length === 0 ? emptyTtl : YOUTUBE_HINT_TTL_MS;
-  if (youTubeHintCache && youTubeHintCache.url === pageUrl && now - youTubeHintCache.at < ttl) {
-    return youTubeHintCache.hints ?? (youTubeHintCache.pending ? await youTubeHintCache.pending : []);
+let youTubeHintCache: YouTubeHintCache | undefined;
+let youTubeHintRequest: { url: string; result: Promise<PageMediaHint[]> } | undefined;
+let youtubeLastOutcome: "empty" | "blocked" = "empty";
+const youtubeIsBlocked = (): boolean => youtubeLastOutcome === "blocked";
+
+/** Signed URLs are renewed this long before they expire. */
+const YOUTUBE_RENEW_BEFORE_MS = 10 * 60_000;
+/** Lifetime of an answer whose URLs carry no expiry (they normally last about six hours). */
+const YOUTUBE_HINT_TTL_MS = 60 * 60_000;
+/** Wait after the first attempt without formats; it doubles with every further one. */
+const YOUTUBE_RETRY_MS = 5_000;
+const YOUTUBE_BLOCKED_RETRY_MS = 60_000;
+const YOUTUBE_MAX_RETRY_MS = 10 * 60_000;
+
+/** Expiry (ms) stated by the signed URLs; undefined when they carry none. */
+function hintsExpireAt(hints: readonly PageMediaHint[]): number | undefined {
+  try {
+    const seconds = Number(new URL(hints[0]?.url ?? "").searchParams.get("expire"));
+    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined;
+  } catch {
+    return undefined;
   }
+}
+
+/**
+ * Formats for the current page, asking the player API as rarely as possible.
+ *
+ * The page is polled every few seconds for as long as it is visible, and every miss costs one
+ * request per client with the user's cookies. A good answer is therefore kept until its URLs are
+ * about to expire, and a failing page is retried at growing intervals instead of every 5 seconds.
+ */
+export async function cachedYouTubeHints(pageUrl: string, fetchImpl: typeof fetch): Promise<PageMediaHint[]> {
+  const cached = youTubeHintCache?.url === pageUrl ? youTubeHintCache : undefined;
+  if (cached !== undefined && Date.now() < cached.until) return cached.hints;
+  if (youTubeHintRequest?.url === pageUrl) return youTubeHintRequest.result;
+
   youtubeLastOutcome = "empty";
-  const pending = collectYouTubeInnerTubeHints(pageUrl, fetchImpl).catch(() => [] as PageMediaHint[]);
-  youTubeHintCache = { url: pageUrl, at: now, pending };
-  const hints = await pending;
-  youTubeHintCache = { url: pageUrl, at: now, hints };
+  const result = collectYouTubeInnerTubeHints(pageUrl, fetchImpl).catch(() => [] as PageMediaHint[]);
+  const request = { url: pageUrl, result };
+  youTubeHintRequest = request;
+  const hints = await result;
+  if (youTubeHintRequest === request) youTubeHintRequest = undefined;
+
+  const now = Date.now();
+  if (hints.length > 0) {
+    const expiresAt = hintsExpireAt(hints);
+    const until = expiresAt === undefined ? now + YOUTUBE_HINT_TTL_MS : expiresAt - YOUTUBE_RENEW_BEFORE_MS;
+    // A clock that is off must not turn an "expired" answer into a request on every poll.
+    youTubeHintCache = { url: pageUrl, hints, until: Math.max(until, now + 60_000), failures: 0 };
+    return hints;
+  }
+  const failures = (cached?.failures ?? 0) + 1;
+  const firstRetry = youtubeIsBlocked() ? YOUTUBE_BLOCKED_RETRY_MS : YOUTUBE_RETRY_MS;
+  const wait = Math.min(YOUTUBE_MAX_RETRY_MS, firstRetry * 2 ** Math.min(failures - 1, 10));
+  youTubeHintCache = { url: pageUrl, hints, until: now + wait, failures };
   return hints;
 }

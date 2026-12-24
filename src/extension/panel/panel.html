@@ -34,10 +34,14 @@
         background: var(--bg);
         color: var(--text);
       }
-      header { padding: 12px 14px 6px; }
+      /* The toolbar popup takes its width from the page; the side panel has a width of its own. */
+      html.popup body { width: 500px; }
+      header { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px 6px; }
+      .header-text { flex: 1 1 auto; min-width: 0; }
       h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
       #page-title { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      ul { list-style: none; margin: 8px 0; padding: 0 10px; display: grid; gap: 8px; }
+      /* minmax(0, 1fr): a long title or quality label must shrink, not push Download off-screen. */
+      ul { list-style: none; margin: 8px 0; padding: 0 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
       li.media-row {
         display: flex;
         align-items: center;
@@ -48,7 +52,7 @@
         border: 1px solid var(--border);
         border-radius: 8px;
       }
-      .media-details { display: grid; min-width: 0; }
+      .media-details { flex: 1 1 0; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
       .media-thumb-wrap {
         position: relative;
         width: 160px;
@@ -82,6 +86,18 @@
         border: 1px solid var(--border);
         border-radius: 5px;
         padding: 2px 4px;
+        width: 100%;
+        text-overflow: ellipsis;
+      }
+      button.media-download { flex: none; }
+      button.media-download[data-action='cancel'] { background: var(--border); color: var(--text); }
+      button.media-download[data-action='cancel']:hover { background: #e03131; color: #fff; }
+      /* Side panel: the button moves below, where there is room for title and menus beside the picture. */
+      @media (max-width: 440px) {
+        li.media-row { flex-wrap: wrap; }
+        .media-thumb-wrap { width: 120px; height: 68px; }
+        .media-details { flex-basis: 150px; }
+        button.media-download { flex: 1 0 100%; }
       }
       .media-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
       .media-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -122,17 +138,40 @@
         cursor: pointer;
       }
       button:disabled { opacity: 0.55; cursor: default; }
-      button.cancel-button {
-        margin-left: auto;
+      button.quiet-button {
+        flex: none;
         font-size: 11.5px;
         padding: 4px 10px;
         background: var(--border);
         color: var(--text);
       }
+      .status-main button.quiet-button { margin-left: auto; align-self: flex-start; }
       button.cancel-button:hover {
         background: #e03131;
         color: #fff;
       }
+
+      #settings { margin: 4px 10px 8px; padding: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; display: grid; gap: 10px; }
+      #settings[hidden] { display: none; }
+      .setting { display: grid; grid-template-columns: minmax(0, 1fr) minmax(120px, 44%); align-items: center; gap: 4px 10px; }
+      .setting.wide { grid-template-columns: minmax(0, 1fr); }
+      .setting-toggle { display: flex; align-items: flex-start; gap: 8px; }
+      .setting-toggle input { margin: 2px 0 0; }
+      .setting-hint, .setting-error { grid-column: 1 / -1; font-size: 11.5px; color: var(--muted); }
+      .setting-error { color: #e03131; }
+      .setting-hint[hidden], .setting-error[hidden], .setting[hidden] { display: none; }
+      #settings select, #settings input[type='text'], #settings textarea {
+        width: 100%;
+        font: inherit;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        padding: 4px 6px;
+      }
+      #settings textarea { min-height: 96px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; resize: vertical; }
+      #settings summary { cursor: pointer; }
+      #settings details[open] summary { margin-bottom: 8px; }
       #empty { padding: 22px 14px; color: var(--muted); text-align: center; }
 
       /* Refined bottom status bar: phase label, detail and a slim progress track. */
@@ -168,6 +207,9 @@
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      /* A finished message has to be readable in full: it says what is wrong or missing. */
+      #status:not([data-tone='progress']) .status-live { flex-wrap: wrap; row-gap: 0; }
+      #status:not([data-tone='progress']) .status-detail { white-space: normal; overflow-wrap: anywhere; }
       #status[data-tone='progress'] .status-dot {
         background: var(--accent);
         box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
@@ -176,6 +218,10 @@
       #status[data-tone='success'] .status-dot {
         background: #2f9e44;
         box-shadow: 0 0 0 3px color-mix(in srgb, #2f9e44 16%, transparent);
+      }
+      #status[data-tone='warning'] .status-dot {
+        background: #e8890c;
+        box-shadow: 0 0 0 3px color-mix(in srgb, #e8890c 18%, transparent);
       }
       #status[data-tone='error'] .status-dot {
         background: #e03131;
@@ -207,9 +253,61 @@
   </head>
   <body>
     <header>
-      <h1>Media Downloader</h1>
-      <span id="page-title">No page</span>
+      <div class="header-text">
+        <h1>Media Downloader</h1>
+        <span id="page-title">No page</span>
+      </div>
+      <button type="button" id="settings-toggle" class="quiet-button" aria-expanded="false" aria-controls="settings">Settings</button>
     </header>
+    <section id="settings" aria-label="Settings" hidden>
+      <div class="setting">
+        <label for="set-quality">Video quality</label>
+        <select id="set-quality">
+          <option value="">Best available</option>
+          <option value="2160">2160p (4K)</option>
+          <option value="1440">1440p</option>
+          <option value="1080">1080p</option>
+          <option value="720">720p</option>
+          <option value="480">480p</option>
+          <option value="360">360p</option>
+        </select>
+        <span class="setting-hint">Selected first for every video, or the closest lower quality it has.</span>
+      </div>
+      <div class="setting">
+        <label for="set-container">Preferred format</label>
+        <select id="set-container"><option value="mp4">MP4</option><option value="mkv">MKV</option></select>
+        <span class="setting-hint">With MP4, MPEG-TS streams keep their original M2TS format.</span>
+      </div>
+      <div class="setting">
+        <label for="set-folder">Folder inside Downloads</label>
+        <input type="text" id="set-folder" placeholder="Downloads" spellcheck="false" autocomplete="off" />
+        <span class="setting-error" id="set-folder-error" role="alert" hidden></span>
+      </div>
+      <div class="setting">
+        <label for="set-parallel">Downloads at the same time</label>
+        <select id="set-parallel"></select>
+      </div>
+      <div class="setting">
+        <label for="set-audio">Audio track</label>
+        <select id="set-audio"><option value="original">Original</option><option value="user_language">My languages</option></select>
+      </div>
+      <div class="setting" id="set-languages-row" hidden>
+        <label for="set-languages">My languages</label>
+        <input type="text" id="set-languages" placeholder="en, de" spellcheck="false" autocomplete="off" />
+        <span class="setting-hint">Language codes in order of preference. Applies to streams that list their languages.</span>
+      </div>
+      <label class="setting-toggle"><input type="checkbox" id="set-youtube-throttle" /><span>Download YouTube videos one at a time</span></label>
+      <label class="setting-toggle"><input type="checkbox" id="set-notify" /><span>Show a desktop notification when a download finishes</span></label>
+      <label class="setting-toggle"><input type="checkbox" id="set-notify-private" /><span>Also for private windows</span></label>
+      <label class="setting-toggle"><input type="checkbox" id="set-menu" /><span>Offer downloads in the right-click menu</span></label>
+      <details class="setting wide">
+        <summary>File naming rules</summary>
+        <textarea id="set-naming" aria-label="File naming rules (JSON)" spellcheck="false" placeholder='{ "max_length": 64, "template": "%title", "rule": [ { "url": "example.com", "template": "%title (%hostname)", "directory": "Example" } ] }'></textarea>
+        <span class="setting-hint">JSON. Placeholders: %title, %hostname, %selector. Leave empty for the page title.</span>
+        <span class="setting-error" id="set-naming-error" role="alert" hidden></span>
+        <button type="button" id="set-naming-save" class="quiet-button">Save rules</button>
+      </details>
+    </section>
     <ul id="media-list"></ul>
     <div id="empty">No media detected on this page yet.</div>
     <div id="status" data-tone="idle">
@@ -219,7 +317,8 @@
           <span class="status-label" id="status-label">Ready</span>
           <span class="status-detail" id="status-detail"></span>
         </span>
-        <button type="button" id="cancel-button" class="cancel-button" hidden>Cancel</button>
+        <button type="button" id="dismiss-button" class="quiet-button" hidden>Dismiss</button>
+        <button type="button" id="cancel-button" class="quiet-button cancel-button" hidden>Cancel</button>
       </div>
       <div class="status-track" id="status-track" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" hidden>
         <div class="status-fill" id="status-fill"></div>

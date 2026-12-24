@@ -109,6 +109,15 @@ export type HlsResult =
       duration: MediaDuration;
       hasDrm: boolean;
       mediaSequence: number;
+      /**
+       * A live stream's sliding window: no end marker, and earlier segments are already gone (the
+       * media sequence has moved on) or the clock says it is airing. Saving it yields only that
+       * window. A missing end marker alone proves nothing, because many finished videos omit it.
+       * `duration` deliberately ignores the marker (F11), so callers that save a file check this.
+       */
+      isLive: boolean;
+      /** METHOD of the first encryption key that covers a segment or its init section. */
+      encryption?: string;
     }
   | { kind: "subtitle"; segments: HlsSegment[] }
   | { kind: "invalid"; reason: "parse error" | "not a valid m3u8" };
@@ -203,6 +212,14 @@ export function videoDemuxerForCodecs(codecs: string): string | undefined {
   if (/vp0?8.*/i.test(codecs)) return "webm";
   if (/vp0?9.*/i.test(codecs)) return "webm";
   return undefined;
+}
+
+/** CODECS that list audio codecs and nothing else (`mp4a.40.2`, `ec-3`, `opus`, ...). */
+const AUDIO_CODEC = /^(?:mp4a|ac-3|ac-4|ec-3|opus|flac|vorbis|mp3|dts[a-z]?)(?:\.|$)/i;
+
+function isAudioOnlyCodecs(codecs: string): boolean {
+  const list = codecs.split(",").map((codec) => codec.trim()).filter((codec) => codec.length > 0);
+  return list.length > 0 && list.every((codec) => AUDIO_CODEC.test(codec));
 }
 
 const SUBTITLE_EXTENSION = /vtt|srt|webvtt|ttml/;
@@ -364,10 +381,29 @@ export function selectAudioRendition(
   }
   let picked: HlsAudioRendition | undefined;
   for (const rendition of renditions) {
+    // A default rendition without a URI is already muxed into the video (RFC 8216 4.3.4.2.1);
+    // returning an earlier rendition instead replaced the default language with another one.
+    if (rendition.default) return rendition.uri === undefined ? undefined : rendition;
     if (rendition.uri !== undefined) picked = rendition;
-    if (rendition.default) break;
   }
   return picked;
+}
+
+/**
+ * Index of the rendition for a wanted height, in a list sorted best first: the exact height, else
+ * the best one below it, else the smallest one above it. Without a wanted height the best wins.
+ */
+export function closestHeightIndex(
+  heights: ReadonlyArray<number | undefined>,
+  wanted: number | undefined,
+): number {
+  if (wanted === undefined || heights.length === 0) return 0;
+  const exact = heights.indexOf(wanted);
+  if (exact >= 0) return exact;
+  const below = heights.findIndex((height) => height !== undefined && height < wanted);
+  if (below >= 0) return below;
+  for (let index = heights.length - 1; index >= 0; index -= 1) if (heights[index] !== undefined) return index;
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +459,9 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
   }
 
   let sawStreamInf = false;
+  let hasEndMarker = false;
+  /** Variants whose CODECS name only audio: real choices when the playlist has no video at all. */
+  const audioOnlyVariants: HlsVariant[] = [];
   let pendingVariant: PendingVariant | undefined;
   let pendingDuration: number | undefined;
   let pendingByteRange: HlsByteRange | undefined;
@@ -440,6 +479,7 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
   const overLimit = (): boolean =>
     segments.length >= MAX_HLS_SEGMENTS ||
     variants.length >= MAX_HLS_VARIANTS ||
+    audioOnlyVariants.length >= MAX_HLS_VARIANTS ||
     subtitleRenditions.length >= MAX_HLS_VARIANTS ||
     audioRenditions.length >= MAX_HLS_VARIANTS;
 
@@ -499,6 +539,10 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
           ...(uri === undefined ? {} : { url: uri }),
         });
       }
+      continue;
+    }
+    if (tag === "#EXT-X-ENDLIST" || (tag === "#EXT-X-PLAYLIST-TYPE" && value?.trim() === "VOD")) {
+      hasEndMarker = true;
       continue;
     }
     if (tag === "#EXT-X-MEDIA-SEQUENCE" && value !== undefined) {
@@ -567,6 +611,8 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
           pendingVariant.codecs === undefined ? "mp4" : videoDemuxerForCodecs(pendingVariant.codecs);
         if (demuxer !== undefined && pendingVariant.videoRange !== "PQ") {
           variants.push({ uri: variantUri, demuxer, ...pendingVariant });
+        } else if (pendingVariant.codecs !== undefined && isAudioOnlyCodecs(pendingVariant.codecs)) {
+          audioOnlyVariants.push({ uri: variantUri, demuxer: "m4a", ...pendingVariant });
         }
       }
       pendingVariant = undefined;
@@ -595,10 +641,13 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
     // `Lm` returns "Empty playlist" when every variant was filtered out; the frozen HlsResult
     // union has no such reason, so the closest contract value is used (documented deviation).
     const shortUrl = (value: string): boolean => value.length <= MAX_URL_LENGTH;
-    if (variants.length === 0) return { kind: "invalid", reason: HLS_NOT_VALID };
+    // Audio-only variants next to video ones are bandwidth fallbacks and stay skipped (F12). A
+    // radio or podcast playlist has nothing else, so there they are the media.
+    const usable = variants.length > 0 ? variants : audioOnlyVariants;
+    if (usable.length === 0) return { kind: "invalid", reason: HLS_NOT_VALID };
     return {
       kind: "master",
-      variants: sortVariants(variants).filter((variant) => shortUrl(variant.uri.href)),
+      variants: sortVariants(usable).filter((variant) => shortUrl(variant.uri.href)),
       audioRenditions: audioRenditions.filter((rendition) => rendition.uri === undefined || shortUrl(rendition.uri.href)),
       subtitleRenditions: subtitleRenditions.filter((rendition) => rendition.url === undefined || shortUrl(rendition.url.href)),
     };
@@ -606,11 +655,17 @@ export function parsePlaylist(text: string, baseUrl: URL): HlsResult {
   if (segments.length === 0) return { kind: "invalid", reason: HLS_NOT_VALID };
   // F10: all segment URIs subtitle resources => subtitle playlist.
   if (segments.every((segment) => isSubtitleUri(segment.uri))) return { kind: "subtitle", segments };
+  const encryption = segments
+    .map((segment) => segment.key?.method ?? segment.map?.key?.method)
+    .find((method) => method !== undefined);
+  const duration = durationOf(segments, Date.now());
   return {
     kind: "media",
     segments: segments.filter((segment) => segment.uri.href.length <= MAX_URL_LENGTH),
-    duration: durationOf(segments, Date.now()),
+    duration,
     hasDrm: contentProtection.size > 0,
     mediaSequence,
+    isLive: !hasEndMarker && (mediaSequence > 1 || duration === "live"),
+    ...(encryption === undefined ? {} : { encryption }),
   };
 }

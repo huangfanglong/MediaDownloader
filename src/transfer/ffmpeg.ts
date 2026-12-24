@@ -21,6 +21,8 @@ export interface FfmpegJob {
   outputName: string;
   /** Estimated size of the produced file, when the caller knows it (copy/remux jobs). */
   expectedOutputBytes?: number;
+  /** Stops the job, also while FFmpeg is already running. */
+  signal?: AbortSignal;
 }
 
 /** Minimal OPFS staging root the runner uses to verify a streamed output exists. */
@@ -48,11 +50,21 @@ export class FfmpegStagingUnavailableError extends Error {
   }
 }
 
+/** Thrown when a job's signal stopped it. */
+export class FfmpegAbortedError extends Error {
+  constructor() {
+    super("ffmpeg job was cancelled");
+    this.name = "FfmpegAbortedError";
+  }
+}
+
 /** Injectable seam so the download worker can be unit-tested without WASM. */
 export interface FfmpegRunnerLike {
   run(job: FfmpegJob): Promise<Uint8Array>;
   /** Optional streaming output: the worker writes directly into OPFS staging. */
   runToStaging?(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void>;
+  /** Playing time of a file in seconds; undefined when its container does not state one. */
+  durationOf?(file: File): Promise<number | undefined>;
 }
 
 /**
@@ -116,6 +128,18 @@ export function mergeArgs(
   return [...args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", outputName];
 }
 
+/**
+ * Streams a copy job takes from its input. `-map 0` also selects data streams, and HLS transport
+ * streams often carry one (timed ID3 metadata) that neither MP4 nor Matroska can store, which made
+ * FFmpeg refuse the whole job after the download had finished.
+ */
+const COPY_STREAMS = ["-map", "0:v?", "-map", "0:a?", "-c", "copy"] as const;
+
+/** ffmpeg args for repackaging a transport stream as MP4 without re-encoding. */
+export function remuxTsArgs(inputName: string, outputName: string): string[] {
+  return ["-hide_banner", "-y", "-i", inputName, ...COPY_STREAMS, "-movflags", "+faststart", outputName];
+}
+
 /** ffmpeg args for extracting MP3 audio from a muxed/audio input. */
 export function mp3Args(inputName: string, outputName: string): string[] {
   return ["-hide_banner", "-y", "-i", inputName, "-vn", "-c:a", "libmp3lame", "-q:a", "2", outputName];
@@ -129,7 +153,7 @@ export function convertArgs(
   transcode: boolean,
 ): string[] {
   const args = ["-hide_banner", "-y", "-i", inputName];
-  if (!transcode) return [...args, "-map", "0", "-c", "copy", outputName];
+  if (!transcode) return [...args, ...COPY_STREAMS, outputName];
   if (container === "webm") {
     return [...args, "-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "libvpx", "-b:v", "2M", "-c:a", "libopus", outputName];
   }
@@ -208,18 +232,72 @@ export class FfmpegRunner implements FfmpegRunnerLike {
   }
 
   run(job: FfmpegJob): Promise<Uint8Array> {
-    return this.enqueue(() => this.runExclusive(job));
+    return this.enqueue(() => this.stoppable(job.signal, () => this.runExclusive(job)));
   }
 
   /** Run an FFmpeg job whose output is written straight into an OPFS staging file. */
   runToStaging(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void> {
-    return this.enqueue(() => this.runStagingExclusive(job, target));
+    return this.enqueue(() => this.stoppable(job.signal, () => this.runStagingExclusive(job, target)));
+  }
+
+  durationOf(file: File): Promise<number | undefined> {
+    return this.enqueue(() => this.probeDuration(file));
+  }
+
+  /**
+   * Run a job that its signal can stop. FFmpeg blocks its worker until it is done, so the only way
+   * to interrupt it is to end that worker; the next job loads a fresh one.
+   */
+  private async stoppable<T>(signal: AbortSignal | undefined, job: () => Promise<T>): Promise<T> {
+    if (signal?.aborted) throw new FfmpegAbortedError();
+    const stop = (): void => this.discardInstance();
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      return await job();
+    } catch (error) {
+      throw signal?.aborted ? new FfmpegAbortedError() : error;
+    } finally {
+      signal?.removeEventListener("abort", stop);
+    }
+  }
+
+  private discardInstance(): void {
+    try {
+      this.instance?.terminate();
+    } catch {
+      /* termination is best-effort */
+    }
+    this.instance = undefined;
+    this.loading = undefined;
+  }
+
+  private async probeDuration(file: File): Promise<number | undefined> {
+    const mountPoint = "/media-downloader-probe";
+    const report = "media-downloader-duration.txt";
+    const ffmpeg = await this.ensureLoaded();
+    await ffmpeg.createDir(mountPoint).catch(() => undefined);
+    try {
+      await ffmpeg.mount(FFFSType.WORKERFS, { blobs: [{ name: file.name, data: file }] }, mountPoint);
+      await ffmpeg.ffprobe([
+        "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", `${mountPoint}/${file.name}`, "-o", report,
+      ]);
+      const seconds = Number.parseFloat(String(await ffmpeg.readFile(report, "utf8")));
+      return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+    } catch {
+      return undefined; // the caller treats an unknown duration as a long one
+    } finally {
+      await ffmpeg.deleteFile(report).catch(() => undefined);
+      await ffmpeg.unmount(mountPoint).catch(() => undefined);
+      await ffmpeg.deleteDir(mountPoint).catch(() => undefined);
+    }
   }
 
   private async runStagingExclusive(job: FfmpegJob, target: FfmpegStagingTarget): Promise<void> {
     const byteLength = job.inputs.reduce((total, input) => total + (input.bytes?.byteLength ?? 0), 0);
     if (byteLength > this.maxByteInputBytes) throw new FfmpegInputTooLargeError(byteLength, this.maxByteInputBytes);
     const ffmpeg = await this.ensureLoaded();
+    if (job.signal?.aborted) throw new FfmpegAbortedError();
     const fileInputs = job.inputs.filter(
       (input): input is Extract<FfmpegInput, { file: File }> => input.file !== undefined,
     );
@@ -257,14 +335,10 @@ export class FfmpegRunner implements FfmpegRunnerLike {
         throw new FfmpegStagingUnavailableError();
       }
     } catch (error) {
-      console.error("[media-downloader] ffmpeg staging failed", job.args.join(" "), String(error));
-      try {
-        this.instance?.terminate();
-      } catch {
-        /* termination is best-effort */
+      if (!job.signal?.aborted) {
+        console.error("[media-downloader] ffmpeg staging failed", job.args.join(" "), String(error));
       }
-      this.instance = undefined;
-      this.loading = undefined;
+      this.discardInstance();
       throw error;
     } finally {
       for (const input of byteInputs) await ffmpeg.deleteFile(input.name).catch(() => undefined);
@@ -285,6 +359,7 @@ export class FfmpegRunner implements FfmpegRunnerLike {
       throw new FfmpegOutputTooLargeError(job.expectedOutputBytes, this.maxMemoryOutputBytes);
     }
     const ffmpeg = await this.ensureLoaded();
+    if (job.signal?.aborted) throw new FfmpegAbortedError();
     const fileInputs = job.inputs.filter(
       (input): input is Extract<FfmpegInput, { file: File }> => input.file !== undefined,
     );
@@ -313,15 +388,11 @@ export class FfmpegRunner implements FfmpegRunnerLike {
       // readFile already returns a fresh Uint8Array; wrapping it again copies the whole output.
       return output instanceof Uint8Array ? output : new TextEncoder().encode(String(output));
     } catch (error) {
-      console.error("[media-downloader] ffmpeg failed", job.args.join(" "), String(error));
-      // A trapped WASM core cannot be reused; drop it so the next attempt loads cleanly.
-      try {
-        this.instance?.terminate();
-      } catch {
-        /* termination is best-effort */
+      if (!job.signal?.aborted) {
+        console.error("[media-downloader] ffmpeg failed", job.args.join(" "), String(error));
       }
-      this.instance = undefined;
-      this.loading = undefined;
+      // A trapped WASM core cannot be reused; drop it so the next attempt loads cleanly.
+      this.discardInstance();
       throw error;
     } finally {
       for (const input of byteInputs) await ffmpeg.deleteFile(input.name).catch(() => undefined);

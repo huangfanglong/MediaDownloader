@@ -2,7 +2,8 @@
  * Runtime platform facts the loop cares about.
  *
  * Evidence: the original branches on a browser flag (`Ue`) derived from
- * `navigator.userAgent`/`browser` presence, and on a Firefox flag (`qe`) for a few behaviours;
+ * `navigator.userAgent`/`browser` presence (only the user agent is used here, see
+ * {@link detectPlatform}), and on a Firefox flag (`qe`) for a few behaviours;
  * Chromium additionally gets `extraHeaders` on webRequest listeners and `offscreen` documents.
  * Reproduced as data so the rest of the code can stay platform-agnostic and testable.
  */
@@ -19,12 +20,11 @@ export interface PlatformProfile {
   readonly supportsSidePanel: boolean;
 }
 
-export function detectPlatform(hints: {
-  hasBrowserNamespace: boolean;
-  userAgent: string;
-  hasSidePanel: boolean;
-}): PlatformProfile {
-  const platform: Platform = /firefox|fxios/i.test(hints.userAgent) || hints.hasBrowserNamespace ? "firefox" : "chromium";
+export function detectPlatform(hints: { userAgent: string; hasSidePanel: boolean }): PlatformProfile {
+  // The user agent is the only reliable signal: Chrome 148 added a global `browser` object, so the
+  // old "has a browser namespace" test classified every current Chromium as Firefox and dropped
+  // `extraHeaders`, which hid Referer from the header replay.
+  const platform: Platform = /firefox|fxios/i.test(hints.userAgent) ? "firefox" : "chromium";
   return {
     platform,
     needsExtraHeaders: platform === "chromium",
@@ -32,17 +32,3 @@ export function detectPlatform(hints: {
     supportsSidePanel: hints.hasSidePanel,
   };
 }
-
-/**
- * Resource types subscribed for media sniffing. `main_frame`/`sub_frame` are included because
- * direct file navigations are media too; `image`, `font`, `stylesheet`, `script` are excluded so
- * thumbnails and page assets never become download candidates.
- * Evidence: 02-detection-pipeline.md D-constants (subscribed resource types).
- */
-export const SNIFF_RESOURCE_TYPES = [
-  "xmlhttprequest",
-  "media",
-  "main_frame",
-  "sub_frame",
-  "other",
-] as const;

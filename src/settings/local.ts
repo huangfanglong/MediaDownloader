@@ -27,6 +27,7 @@ import {
 } from "../protocol/messages.js";
 import { decode, encode } from "../protocol/serde.js";
 import {
+  behaviourHash,
   DEFAULT_RULESET,
   defaultBehaviours,
   RULESET_SCHEMA_VERSION,
@@ -134,6 +135,9 @@ export interface PersistentSettings {
   subtitle_languages: Set<string>;
 }
 
+/** 2: `preferred_quality` became a choice the user can make (see {@link createDefaultSettings}). */
+const SETTINGS_VERSION = 2;
+
 /** Deep copy of the scanner config so callers can never mutate the shared default. */
 function cloneGytScanner(config: GytScannerConfig): GytScannerConfig {
   return {
@@ -149,7 +153,7 @@ function cloneGytScanner(config: GytScannerConfig): GytScannerConfig {
  */
 export function createDefaultSettings(): PersistentSettings {
   return {
-    version: 1,
+    version: SETTINGS_VERSION,
     default_action: "download",
     default_action_per_hostname: new Map<string, DefaultAction>(),
     downloaded: new Map<string, DownloadedRecord>(),
@@ -173,7 +177,9 @@ export function createDefaultSettings(): PersistentSettings {
     show_transient_history: true,
     ui_theme: "system",
     use_context_menu: true,
-    preferred_quality: 1080,
+    // The shipped default is 1080. No version before 2 had a way to change it, while the panel always
+    // offered the best rendition first; `null` (best available) keeps that now that it is wired up.
+    preferred_quality: null,
     preferred_av_muxer: "mp4",
     popup_size: "medium",
     font_size: "default",
@@ -210,6 +216,13 @@ export interface RemoteRulesetUpdate {
   revision: string;
 }
 
+/**
+ * The one flag a downloaded file may not set: it stops detection on the listed sites. The ruleset
+ * comes from a server this project does not run, which may tune site quirks but must not be able to
+ * switch the extension off. The embedded list stays in charge of it.
+ */
+const LOCAL_ONLY_BEHAVIOUR = behaviourHash("BLOCK_MEDIA_DETECTION");
+
 /** Validate a downloaded ruleset and merge its website lists over the embedded defaults. */
 export function parseRemoteRuleset(raw: unknown): RemoteRulesetUpdate | undefined {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -234,6 +247,7 @@ export function parseRemoteRuleset(raw: unknown): RemoteRulesetUpdate | undefine
       if (typeof record.behaviour_hash !== "string" || !Array.isArray(record.domain_hash_set)) {
         continue;
       }
+      if (record.behaviour_hash === LOCAL_ONLY_BEHAVIOUR) continue;
       websites.set(
         record.behaviour_hash,
         new Set(record.domain_hash_set.filter((value): value is string => typeof value === "string")),
@@ -749,7 +763,12 @@ const FIELD_RESTORERS: Partial<Record<keyof PersistentSettings, FieldRestorer>> 
         ([flag, domains]) =>
           typeof flag === "string" && domains instanceof Set && [...domains].every((hash) => typeof hash === "string"),
       );
-    return usable ? restored : { ...restored, websites: (fallback as RemoteBehaviours).websites };
+    const defaults = (fallback as RemoteBehaviours).websites;
+    if (!usable) return { ...restored, websites: defaults };
+    // A ruleset stored by an earlier version may still carry a downloaded detection block list.
+    const kept = new Map(websites);
+    kept.set(LOCAL_ONLY_BEHAVIOUR, defaults.get(LOCAL_ONLY_BEHAVIOUR) ?? new Set<string>());
+    return { ...restored, websites: kept };
   },
 };
 
@@ -779,6 +798,11 @@ export function decodeState(wire: unknown): PersistentSettings {
     if (value === undefined) continue;
     const restorer = FIELD_RESTORERS[key];
     result[key] = restorer !== undefined ? restorer(value, defaults[key]) : restoreField(value, defaults[key]);
+  }
+  if ((result.version as number) < SETTINGS_VERSION) {
+    // Written by a version without a settings page: its 1080 is the old built-in value, not a wish.
+    if (result.preferred_quality === 1080) result.preferred_quality = null;
+    result.version = SETTINGS_VERSION;
   }
   return result as unknown as PersistentSettings;
 }

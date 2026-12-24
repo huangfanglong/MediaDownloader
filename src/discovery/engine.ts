@@ -37,6 +37,7 @@ import type { BehaviourFlag } from "../settings/flags.js";
 import { cyrb53 } from "../protocol/channels.js";
 import { canonicalHlsManifestUrl } from "../manifests/hls.js";
 import {
+  directAudioExtension,
   isBlockedInitiatorHost,
   isJsonContentType,
   mimeToDemuxer,
@@ -79,8 +80,12 @@ export const SMALL_FILE_THRESHOLD_BYTES = 5e5;
  */
 export const INITIATOR_SUPPRESSION_THRESHOLD_BYTES = 2e7;
 
-/** Reject a further item once the tab already holds more than this many of the same type (D30). */
-export const SAME_TYPE_ITEM_CAP = 10;
+/**
+ * How many direct files (and unparsed playlists) one tab keeps. The original refused every further
+ * item after the eleventh (D30), which hid the later videos of a gallery or thread without a word;
+ * here the oldest makes room, so what the user just played is always there.
+ */
+export const RECENT_ITEMS_PER_TYPE = 50;
 
 /** FIFO bounded-registry size for `FIFO_DISCOVERED_WEBSITES` sites (original `bs(30)`, D29). */
 export const FIFO_DISCOVERED_ITEM_CAP = 30;
@@ -168,6 +173,8 @@ export interface ResponseStartedEvent {
   tabId: number;
   frameId: number;
   type: string;
+  /** HTTP method; absent means GET. */
+  method?: string;
   initiator?: string;
   statusCode: number;
   timeStamp: number;
@@ -193,6 +200,8 @@ export interface AttachPlaylistExtra {
   /** Native output container detected from the media playlist. */
   extension?: string;
   has_drm?: boolean;
+  encryption?: string;
+  is_live?: boolean;
   subtitles?: SubtitleTrack[];
   /** Demuxer for `m3u8` media playlists (`"mp4"` by default, `"mp3"` audio-only sites). */
   demuxer?: string;
@@ -206,6 +215,8 @@ export interface AttachPlaylistExtra {
 interface SendHeadersRecord {
   timeStamp: number;
   headers: HeaderPair[];
+  /** URL of the request's first hop; redirects keep the request id. */
+  firstUrl: string;
 }
 
 interface TabRegistry {
@@ -235,6 +246,26 @@ function headersFromPairs(pairs: readonly HeaderPair[] | undefined): Headers {
     }
   }
   return headers;
+}
+
+/** A poll that only changes its query (`?_=<timestamp>`) is still the same non-manifest. */
+const notedKey = (url: URL): string => `${url.origin}${url.pathname}`;
+
+/** Does one of a direct item's renditions use this address? */
+function playsUrl(item: MediaItem, url: URL): boolean {
+  return (
+    item.type === "http_playlist" &&
+    (item.playlist ?? []).some((entry) => entry.av?.video !== false && entry.av?.video?.href === url.href)
+  );
+}
+
+/** Fill in descriptive fields `target` does not have yet. */
+function describeFrom(target: MediaItem, source: MediaItem): void {
+  target.title ??= source.title;
+  target.thumbnail_url ??= source.thumbnail_url;
+  target.rendered_width ??= source.rendered_width;
+  target.rendered_height ??= source.rendered_height;
+  target.estimated_bitrate ??= source.estimated_bitrate;
 }
 
 /** Render a printable URL from a parsed URL for use in hashes/keys. */
@@ -286,6 +317,7 @@ export class DiscoveryEngine {
       this.sendHeaders.set(event.requestId, {
         timeStamp: event.timeStamp,
         headers: event.requestHeaders,
+        firstUrl: this.sendHeaders.get(event.requestId)?.firstUrl ?? event.url,
       });
     }
   }
@@ -363,11 +395,12 @@ export class DiscoveryEngine {
         if (dash) return dash;
       }
 
-      // JSON media manifests (DASH-in-JSON class): a `.json` XHR with a json content type is a
-      // speculative manifest candidate. The manifest layer resolves it by parsing the body and
-      // removes it (with a negative-URL cache) when the body proves not to be a manifest.
+      // JSON media manifests (DASH-in-JSON class): a GET for a manifest-like `.json` name is a
+      // speculative candidate. The manifest layer reads the body and registers the item only when
+      // it really is a manifest; otherwise the address is remembered and not asked for again.
       if (
         event.type === "xmlhttprequest" &&
+        (event.method ?? "GET") === "GET" &&
         isJsonContentType(contentType) &&
         mediaUrl &&
         JSON_MANIFEST_URL_PATTERN.test(mediaUrl.pathname) &&
@@ -449,8 +482,8 @@ export class DiscoveryEngine {
 
   /**
    * Speculative candidate for a JSON media manifest (`master.json` class). It rides the HLS
-   * pipeline: the manifest layer fetches the body, maps it onto the media-playlist shape, and
-   * either enriches this item or removes it when the JSON is not a media manifest.
+   * pipeline: the manifest layer fetches the body, maps it onto the media-playlist shape and only
+   * then inserts the item. It is not registered here, so a wrong guess never becomes a row.
    */
   private createJsonManifestCandidate(
     event: ResponseStartedEvent,
@@ -471,7 +504,6 @@ export class DiscoveryEngine {
       discovery_timestamp_ms: this.deps.now(),
       ...(event.frameId !== 0 ? { frame_id: event.frameId } : {}),
     };
-    this.register(item, event.tabId);
     return item;
   }
 
@@ -486,14 +518,14 @@ export class DiscoveryEngine {
       if (oldest.done) break;
       this.notManifestUrls.delete(oldest.value);
     }
-    this.notManifestUrls.set(url.href, now);
+    this.notManifestUrls.set(notedKey(url), now);
   }
 
   private isNotedNotAManifest(url: URL): boolean {
-    const at = this.notManifestUrls.get(url.href);
+    const at = this.notManifestUrls.get(notedKey(url));
     if (at === undefined) return false;
     if (this.deps.now() - at > NOT_A_MANIFEST_TTL_MS) {
-      this.notManifestUrls.delete(url.href);
+      this.notManifestUrls.delete(notedKey(url));
       return false;
     }
     return true;
@@ -551,9 +583,17 @@ export class DiscoveryEngine {
       mediaUrl,
     );
 
+    const requestedUrl = tryUrl(this.sendHeaders.get(event.requestId)?.firstUrl);
+    const audioExtension = directAudioExtension(
+      responseHeaders.get("content-type") ?? undefined,
+      mediaUrl,
+    );
+
     const entry: PlaylistEntry = {
       quality: {},
-      demuxer: descriptor.libavDemuxer ?? mimeDemuxer ?? "mp4",
+      // Without a MIME match the file name still says what this is. Claiming "mp4" for a .wmv made a
+      // requested MP4 look like the source, and its bytes were saved unconverted under that name.
+      demuxer: audioExtension ?? descriptor.libavDemuxer ?? mimeDemuxer ?? descriptor.extension,
       av: { video: mediaUrl, audio: false },
       ...(size !== undefined ? { size } : {}),
     };
@@ -565,17 +605,52 @@ export class DiscoveryEngine {
       initiator,
       playlist: [entry],
       libav_demuxer: descriptor.libavDemuxer,
-      extension: descriptor.extension,
+      extension: audioExtension ?? descriptor.extension,
       filename: descriptor.filename,
       supports_byte_ranges: supportsByteRanges,
       duration: "unknown",
       has_drm: false,
       cache: "default",
       discovery_timestamp_ms: this.deps.now(),
+      ...(requestedUrl !== undefined && requestedUrl.href !== mediaUrl.href
+        ? { requested_url: requestedUrl }
+        : {}),
       ...(event.frameId !== 0 ? { frame_id: event.frameId } : {}),
     };
     this.register(item, event.tabId);
+    this.mergeRedirectedRow(item, event.tabId);
     return item;
+  }
+
+  /**
+   * A page reports the address in its player while the network reports where that address
+   * redirected to. They are one video: keep the network's row, which has the real size and type,
+   * and take over what only the page knows. A row with several qualities is worth more than the
+   * one file that happened to be playing, so there the page's row stays.
+   */
+  private mergeRedirectedRow(item: MediaItem, tabId: number): void {
+    const media = this.tabs.get(tabId)?.media;
+    if (item.requested_url === undefined || media?.get(item.hash) !== item) return;
+    for (const [hash, existing] of media) {
+      if (existing === item || !playsUrl(existing, item.requested_url)) continue;
+      if ((existing.playlist?.length ?? 0) > 1) {
+        media.delete(item.hash);
+        return;
+      }
+      describeFrom(item, existing);
+      media.delete(hash);
+    }
+  }
+
+  /** The row a page hint is already covered by because its URL redirected there. */
+  absorbRedirectedHint(hint: MediaItem, tabId: number): MediaItem | undefined {
+    if ((hint.playlist?.length ?? 0) > 1) return undefined;
+    for (const existing of this.tabs.get(tabId)?.media.values() ?? []) {
+      if (existing.requested_url === undefined || !playsUrl(hint, existing.requested_url)) continue;
+      describeFrom(existing, hint);
+      return existing;
+    }
+    return undefined;
   }
 
   // -- manifest enrichment -------------------------------------------------------------------
@@ -601,6 +676,8 @@ export class DiscoveryEngine {
     if (extra.duration !== undefined) item.duration = extra.duration;
     if (extra.extension !== undefined) item.extension = extra.extension;
     if (extra.has_drm !== undefined) item.has_drm = extra.has_drm;
+    if (extra.encryption !== undefined) item.encryption = extra.encryption;
+    if (extra.is_live !== undefined) item.is_live = extra.is_live;
     if (extra.subtitles !== undefined) item.subtitles = extra.subtitles;
     if (extra.demuxer !== undefined) item.demuxer = extra.demuxer;
 
@@ -800,10 +877,6 @@ export class DiscoveryEngine {
       ) {
         return false;
       }
-      const sameTypeCount = [...media.values()].filter(
-        (existing) => existing.type === item.type,
-      ).length;
-      if (sameTypeCount > SAME_TYPE_ITEM_CAP) return false;
     }
 
     // A media-playlist URL already covered by a parsed master playlist cannot come back (D30 #5).
@@ -829,6 +902,13 @@ export class DiscoveryEngine {
       this.supersede(item, tab);
     }
     if (tab.fifo) this.trimFifo(tab.media);
+    else this.trimType(item.type, tab.media);
+  }
+
+  /** Drop the oldest items of one type once a tab holds too many of them. */
+  private trimType(type: MediaType, media: Map<string, MediaItem>): void {
+    const hashes = [...media.values()].filter((item) => item.type === type).map((item) => item.hash);
+    for (const hash of hashes.slice(0, Math.max(0, hashes.length - RECENT_ITEMS_PER_TYPE))) media.delete(hash);
   }
 
   /** Supersede rules shared by fresh detection (`Vx`) and manifest enrichment (D31). */

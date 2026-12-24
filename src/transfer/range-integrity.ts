@@ -8,6 +8,7 @@
  * fetches do); a cross-origin page-context response may hide it, so that caller can only enforce
  * the weaker checks (status and body length).
  */
+import { err, ok, type Result } from "../core/option.js";
 
 export interface RangeResponseFacts {
   /** Offset requested with `Range: bytes=<offset>-<end>`. */
@@ -132,4 +133,42 @@ export function checkRangeResponse(facts: RangeResponseFacts): RangeResponseVerd
     end: parsed.end,
     ...(parsed.total === undefined ? {} : { total: parsed.total }),
   };
+}
+
+/** Parse the `bytes=<start>-<end>` value the segment planner produces; undefined when malformed. */
+export function parseByteRange(range: string): { start: number; end: number } | undefined {
+  const match = /^bytes=(\d+)-(\d+)$/u.exec(range.trim());
+  if (match === null) return undefined;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start ? { start, end } : undefined;
+}
+
+/**
+ * The bytes a segment asked for with `Range`, or the reason the body cannot be them.
+ *
+ * A byte-range playlist addresses every segment inside one file, so a server (or a fallback
+ * request) that ignores `Range` answers each segment with the complete file. Written as is, the
+ * output repeats that file once per segment; the requested part has to be cut out of it instead.
+ */
+export function bytesForRange(
+  range: string,
+  response: { status: number; body: Uint8Array; contentRange?: string | null },
+): Result<Uint8Array, string> {
+  const wanted = parseByteRange(range);
+  if (wanted === undefined) return err(`unsupported byte range "${range}"`);
+  const { start, end } = wanted;
+  if (response.status === 200) {
+    return response.body.byteLength > start
+      ? ok(response.body.subarray(start, end + 1))
+      : err(`byte range ignored: a ${response.body.byteLength}-byte body cannot hold offset ${start}`);
+  }
+  const verdict = checkRangeResponse({
+    requestedOffset: start,
+    requestedLength: end - start + 1,
+    status: response.status,
+    bodyLength: response.body.byteLength,
+    contentRange: response.contentRange ?? null,
+  });
+  return verdict.tag === "Err" ? err(verdict.reason) : ok(response.body);
 }

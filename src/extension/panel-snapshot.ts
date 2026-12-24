@@ -4,9 +4,12 @@
  * The original UI renders directly from storage state; the rebuild pushes an explicit snapshot so
  * the panel never depends on internal Map/URL/Headers shapes (and can be tested without a DOM).
  */
-import type { MediaItem, PlaylistEntry, TabMeta } from "../core/types.js";
+import { encryptedMediaMessage, type MediaItem, type PlaylistEntry, type TabMeta } from "../core/types.js";
 import { renderBasename } from "../naming/render.js";
+import { autoContainer } from "../plan/build.js";
+import { selectPlaylistEntry } from "../plan/strategies.js";
 import { decode } from "../protocol/serde.js";
+import type { PersistentSettings } from "../settings/local.js";
 
 export interface PanelMediaRow {
   hash: string;
@@ -19,8 +22,12 @@ export interface PanelMediaRow {
   thumbnail?: string;
   /** Quality dropdown entries (best first); empty/undefined for single-rendition media. */
   variants?: Array<{ index: number; label: string; container?: string }>;
+  /** Entry the preferred-quality setting selects; the menu starts there. */
+  preferred_variant?: number;
   /** Why Auto will use a container different from the selected quality's codec. */
   muxNote?: string;
+  /** Said before the download: a live stream can only be saved as far as it is available. */
+  liveNote?: string;
   /** Muted hover-preview source (direct video track; absent for manifests). */
   preview?: string;
   /** Visible reason when this detected media cannot be downloaded yet. */
@@ -47,6 +54,22 @@ export interface PanelNotificationRow {
   message?: string;
 }
 
+/** The settings the panel offers, in the form its controls use. */
+export interface PanelSettings {
+  preferred_quality: number | null;
+  preferred_av_muxer: "mp4" | "mkv";
+  download_directory: string;
+  max_concurrent_downloads: number;
+  youtube_throttle: boolean;
+  preferred_audio_strategy: "original" | "user_language";
+  preferred_audio_languages: string[];
+  show_desktop_notifications: boolean;
+  show_desktop_notifications_private: boolean;
+  use_context_menu: boolean;
+  /** The naming rules file as the user wrote it. */
+  naming_rules: string;
+}
+
 export interface PanelSnapshot {
   tab_id?: number;
   page_url?: string;
@@ -55,6 +78,7 @@ export interface PanelSnapshot {
   media: PanelMediaRow[];
   downloading: PanelDownloadRow[];
   notifications: PanelNotificationRow[];
+  settings?: PanelSettings;
 }
 
 export interface PanelSnapshotInput {
@@ -75,7 +99,26 @@ export interface PanelSnapshotInput {
     string,
     { type: string; message?: string; details?: string; has_drm?: boolean }
   >;
+  settings?: PersistentSettings;
 }
+
+export function panelSettings(settings: PersistentSettings): PanelSettings {
+  return {
+    preferred_quality: settings.preferred_quality,
+    preferred_av_muxer: settings.preferred_av_muxer,
+    download_directory: settings.download_directory,
+    max_concurrent_downloads: settings.max_concurrent_downloads,
+    youtube_throttle: settings.youtube_throttle,
+    preferred_audio_strategy: settings.preferred_audio_strategy,
+    preferred_audio_languages: [...settings.preferred_audio_languages],
+    show_desktop_notifications: settings.show_desktop_notifications,
+    show_desktop_notifications_private: settings.show_desktop_notifications_private,
+    use_context_menu: settings.use_context_menu,
+    naming_rules: settings.smartnaming.source ?? "",
+  };
+}
+
+const LIVE_NOTE = "Live stream: saves only the part available now";
 
 const toArray = (media: PanelSnapshotInput["media"]): MediaItem[] =>
   Array.isArray(media) ? [...media] : [...(media as ReadonlyMap<string, MediaItem>).values()];
@@ -161,14 +204,37 @@ function previewUrl(item: MediaItem): string | undefined {
   return undefined;
 }
 
+/**
+ * An item the way the panel names it: with the extension its file will get, not the one its source
+ * has. A stream with separate audio was listed as "clip.m2ts" and then saved as "clip.mp4".
+ */
+function asSaved(item: MediaItem, settings: PersistentSettings | undefined): MediaItem {
+  const entry = selectPlaylistEntry(item, settings?.preferred_quality ?? undefined)?.entry;
+  const extension =
+    entry === undefined ? undefined : autoContainer(item, entry, settings?.preferred_av_muxer ?? "mp4");
+  return extension === undefined || extension === item.extension ? item : { ...item, extension };
+}
+
 export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
   const pageThumbnail = input.meta?.thumbnail_url?.href;
+  const preferredMuxer = input.settings?.preferred_av_muxer ?? "mp4";
   const media = toArray(input.media).map((item): PanelMediaRow => ({
     hash: item.hash,
     type: item.type,
-    label: mediaLabel(item, input.meta),
-    ...(item.extension !== undefined ? { extension: item.extension } : {}),
-    ...(item.duration !== undefined ? { duration: item.duration } : {}),
+    label: mediaLabel(asSaved(item, input.settings), input.meta),
+    ...((): { extension?: string } => {
+      const { extension } = asSaved(item, input.settings);
+      return extension === undefined ? {} : { extension };
+    })(),
+    ...(item.is_live === true
+      ? { duration: "Live", liveNote: LIVE_NOTE }
+      : item.duration !== undefined
+        ? { duration: item.duration }
+        : {}),
+    ...((): { preferred_variant?: number } => {
+      const index = selectPlaylistEntry(item, input.settings?.preferred_quality ?? undefined)?.index;
+      return index === undefined || index === 0 ? {} : { preferred_variant: index };
+    })(),
     ...(item.playlist?.[0]?.size !== undefined ? { size: item.playlist[0].size } : {}),
     ...((item.thumbnail_url?.href ?? pageThumbnail) !== undefined
       ? { thumbnail: item.thumbnail_url?.href ?? pageThumbnail }
@@ -190,43 +256,45 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
         }
         const rate = bitrateLabel(fallbackQuality.bitrate);
         if (rate !== undefined) parts.push(rate);
+        const container = isHls
+          ? autoContainer(item, { demuxer: item.demuxer ?? "mp4", quality: {} }, preferredMuxer)
+          : undefined;
         return {
           variants: [{
             index: 0,
             label: parts.join(" · "),
-            ...(isHls && item.extension !== undefined ? { container: item.extension } : {}),
+            ...(container !== undefined ? { container } : {}),
           }],
         };
       }
       // Show the real rendition label even when it is the only one. "Best available" hid the
       // codec/resolution that the adapter already knew.
       const labels = entries.map((entry, index) => variantLabel(entry, index, fallbackQuality));
-      // HLS uses the container found in the media playlist. Instagram WEBM video with AAC audio
-      // uses MKV because that pair cannot be copied into WEBM.
-      const outputContainers = entries.map((entry) => {
-        if (isHls) return item.extension;
-        return item.type === "http_playlist" &&
+      // Instagram WEBM video with AAC audio uses MKV because that pair cannot be copied into WEBM.
+      const isMixed = entries.map(
+        (entry) =>
+          item.type === "http_playlist" &&
           item.is_youtube !== true &&
           entry.demuxer === "webm" &&
           entry.av?.audio !== undefined &&
-          entry.av.audio !== false
-          ? "mkv"
-          : undefined;
-      });
+          entry.av.audio !== false,
+      );
+      const outputContainers = entries.map((entry, index) =>
+        isMixed[index] ? "mkv" : autoContainer(item, entry, preferredMuxer),
+      );
       const renderedLabels = labels.map((label, index) => {
         if (outputContainers[index] === "m2ts") return label.replace(/^MP4/u, "M2TS");
-        return outputContainers[index] === "mkv" ? label.replace(/^WEBM/u, "WEBM video") : label;
+        return isMixed[index] ? label.replace(/^WEBM/u, "WEBM video") : label;
       });
       const labelCounts = new Map<string, number>();
       for (const label of renderedLabels) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
-      const mixed = outputContainers.some((container) => container === "mkv");
       return {
         variants: renderedLabels.map((label, index) => ({
           index,
           label: (labelCounts.get(label) ?? 0) > 1 ? `${label} (${index + 1})` : label,
           ...(outputContainers[index] !== undefined ? { container: outputContainers[index] } : {}),
         })),
-        ...(mixed ? { muxNote: "WEBM video + AAC audio → saves as MKV" } : {}),
+        ...(isMixed.includes(true) ? { muxNote: "WEBM video + AAC audio → saves as MKV" } : {}),
       };
     })(),
     ...(previewUrl(item) !== undefined ? { preview: previewUrl(item) } : {}),
@@ -234,7 +302,9 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
       ? { download_disabled_reason: "DASH downloads are not supported yet" }
       : item.has_drm === true
         ? { download_disabled_reason: "Protected media cannot be downloaded" }
-        : {}),
+        : item.encryption !== undefined
+          ? { download_disabled_reason: encryptedMediaMessage(item.encryption) }
+          : {}),
     ...((): { source: PanelMediaRow["source"]; sources: NonNullable<PanelMediaRow["sources"]> } => {
       if (item.hls_url !== undefined) {
         return {
@@ -261,6 +331,7 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
     ...(input.meta?.title !== undefined ? { page_title: input.meta.title } : {}),
     ...(input.meta?.default_action !== undefined ? { default_action: input.meta.default_action } : {}),
     media,
+    ...(input.settings === undefined ? {} : { settings: panelSettings(input.settings) }),
     downloading: [...input.downloading.entries()].map(([downloadId, entry]) => ({
       download_id: downloadId,
       status: entry.status,
@@ -315,6 +386,8 @@ export function panelMediaSignature(media: readonly PanelMediaRow[]): string {
         (row.sources ?? []).map((source) => source.value).join(","),
         (row.variants ?? []).map((variant) => `${variant.index}:${variant.label}:${variant.container ?? ""}`).join(","),
         row.muxNote ?? "",
+        row.liveNote ?? "",
+        String(row.preferred_variant ?? ""),
         row.download_disabled_reason ?? "",
       ].join("\u0001"),
     )
@@ -379,6 +452,8 @@ function parseMediaRow(value: unknown): PanelMediaRow | undefined {
   const thumbnail = asString(value.thumbnail);
   const preview = asString(value.preview);
   const muxNote = asString(value.muxNote);
+  const liveNote = asString(value.liveNote);
+  const preferredVariant = asFiniteNumber(value.preferred_variant);
   const downloadDisabled = asString(value.download_disabled_reason);
   const variants = Array.isArray(value.variants)
     ? value.variants.slice(0, MAX_VARIANTS).map(parseVariant).filter(notUndefined)
@@ -398,6 +473,8 @@ function parseMediaRow(value: unknown): PanelMediaRow | undefined {
     ...(thumbnail !== undefined ? { thumbnail } : {}),
     ...(variants.length > 0 ? { variants } : {}),
     ...(muxNote !== undefined ? { muxNote } : {}),
+    ...(liveNote !== undefined ? { liveNote } : {}),
+    ...(preferredVariant !== undefined ? { preferred_variant: preferredVariant } : {}),
     ...(preview !== undefined ? { preview } : {}),
     ...(downloadDisabled !== undefined ? { download_disabled_reason: downloadDisabled } : {}),
     ...(sourceTag === "FMT" || sourceTag === "HLS" || sourceTag === "DASH" ? { source: sourceTag } : {}),
@@ -432,6 +509,34 @@ function parseNotificationRow(value: unknown): PanelNotificationRow | undefined 
   return { type, ...(message !== undefined ? { message } : {}) };
 }
 
+/** The settings view needs every field; a partial object is treated as "no settings". */
+function parseSettings(value: unknown): PanelSettings | undefined {
+  if (!isRecord(value)) return undefined;
+  const quality = value.preferred_quality === null ? null : asFiniteNumber(value.preferred_quality);
+  const folder = asString(value.download_directory);
+  const parallel = asFiniteNumber(value.max_concurrent_downloads);
+  const rules = asString(value.naming_rules);
+  if (quality === undefined || folder === undefined || parallel === undefined || rules === undefined) {
+    return undefined;
+  }
+  return {
+    preferred_quality: quality,
+    preferred_av_muxer: value.preferred_av_muxer === "mkv" ? "mkv" : "mp4",
+    download_directory: folder,
+    max_concurrent_downloads: parallel,
+    youtube_throttle: value.youtube_throttle === true,
+    preferred_audio_strategy:
+      value.preferred_audio_strategy === "user_language" ? "user_language" : "original",
+    preferred_audio_languages: Array.isArray(value.preferred_audio_languages)
+      ? value.preferred_audio_languages.map(asString).filter(notUndefined)
+      : [],
+    show_desktop_notifications: value.show_desktop_notifications === true,
+    show_desktop_notifications_private: value.show_desktop_notifications_private === true,
+    use_context_menu: value.use_context_menu === true,
+    naming_rules: rules,
+  };
+}
+
 /**
  * Decode and validate the snapshot pushed on channel 6.
  *
@@ -456,7 +561,9 @@ export function decodePanelSnapshot(wire: unknown): PanelSnapshot | undefined {
   const defaultAction = asString(decoded.default_action);
   const downloading = Array.isArray(decoded.downloading) ? decoded.downloading : [];
   const notifications = Array.isArray(decoded.notifications) ? decoded.notifications : [];
+  const settings = parseSettings(decoded.settings);
   return {
+    ...(settings !== undefined ? { settings } : {}),
     ...(tabId !== undefined && Number.isInteger(tabId) && tabId > 0 ? { tab_id: tabId } : {}),
     ...(pageUrl !== undefined ? { page_url: pageUrl } : {}),
     ...(pageTitle !== undefined ? { page_title: pageTitle } : {}),

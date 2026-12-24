@@ -32,6 +32,12 @@ describe("panel status presentation", () => {
 
     const finishing = statusPresentation([download("finalizing")], []);
     expect(finishing.label).toBe("Finishing file");
+    // The last download percentage says nothing about the conversion that is running now.
+    expect(statusPresentation([download("finalizing", 0)], [])).toEqual({
+      tone: "progress",
+      label: "Finishing file",
+      detail: "Processing the downloaded media…",
+    });
     expect(finishing.tone).toBe("progress");
   });
 

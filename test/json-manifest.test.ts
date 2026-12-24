@@ -16,6 +16,7 @@ import { DownloadWorker } from "../src/extension/download-worker.js";
 import { WorkerClient } from "../src/extension/worker-client.js";
 import { parseJsonMediaManifest, selectBestVideoTrack } from "../src/manifests/json-manifest.js";
 import type { MediaItem, TabMeta } from "../src/core/types.js";
+import type { FetchLike } from "../src/transfer/fetch.js";
 import { makeResponseStartedEvent, headerList, fixedNow } from "./fixtures/detection.js";
 import { makeEngine } from "./helpers/discovery-harness.js";
 import { createFetch, createFakeOpfs } from "./helpers/transfer-fakes.js";
@@ -268,10 +269,10 @@ describe("enrichment: JSON manifests", () => {
     expect(enriched?.has_drm).toBe(true);
   });
 
-  it("removes a speculative candidate whose JSON is not a media manifest", async () => {
+  it("never lists a candidate whose JSON is not a media manifest", async () => {
     const engine = makeEngine();
     const item = candidateFor(engine);
-    expect(engine.mediaForTab(1).size).toBe(1);
+    expect(engine.mediaForTab(1).size).toBe(0);
     const enrichment = new ManifestEnrichment(
       createFetch(new Map([[JSON_MANIFEST_URL, JSON.stringify(CONFIG_JSON)]])),
       engine,
@@ -286,12 +287,37 @@ describe("enrichment: JSON manifests", () => {
     }))).toBeNull();
   });
 
-  it("keeps the candidate when the manifest fetch fails", async () => {
+  it.each([
+    { status: 403, listed: 1 },
+    { status: 503, listed: 1 },
+    { status: 404, listed: 0 },
+    { status: 405, listed: 0 },
+  ])("lists a candidate the server refuses to us, not one that is not there (HTTP $status)", async (expected) => {
     const engine = makeEngine();
-    const item = candidateFor(engine);
-    const enrichment = new ManifestEnrichment(createFetch(new Map()), engine, fixedNow());
-    await enrichment.enrichHls(item, 1);
-    expect(engine.mediaForTab(1).size).toBe(1);
+    const refuse: FetchLike = async () => ({ status: expected.status, ok: false, body: null });
+    await new ManifestEnrichment(refuse, engine, fixedNow()).enrichHls(candidateFor(engine), 1);
+    expect(engine.mediaForTab(1).size).toBe(expected.listed);
+    // Pollers add a changing query; either way the address is not asked for again soon.
+    expect(engine.onResponseStarted(makeResponseStartedEvent({
+      type: "xmlhttprequest",
+      url: `${JSON_MANIFEST_URL}&_=2`,
+      responseHeaders: headerList({ "content-type": "application/json" }),
+    }))).toBeNull();
+  });
+
+  it("does not ask for ordinary JSON files or for anything a page POSTs", () => {
+    const engine = makeEngine();
+    const respond = (url: string, method = "GET"): unknown => engine.onResponseStarted(makeResponseStartedEvent({
+      type: "xmlhttprequest",
+      url,
+      method,
+      responseHeaders: headerList({ "content-type": "application/json" }),
+    }));
+    for (const path of ["cart.json", "cart/add.json", "status.json", "config.json", "package.json", "asset-manifest.json"]) {
+      expect(respond(`https://shop.example/${path}`), path).toBeNull();
+    }
+    expect(respond("https://cdn.example.com/v2/playlist.json?token=1", "POST")).toBeNull();
+    expect(respond("https://cdn.example.com/v2/playlist.json?token=1")).not.toBeNull();
   });
 });
 

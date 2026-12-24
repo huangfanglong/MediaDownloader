@@ -187,7 +187,8 @@ const downloadsGateway = (): DownloadsGateway => {
             filename: item.filename,
             ...(typeof item.url === "string" ? { url: item.url } : {}),
             ...(typeof item.id === "number" ? { id: item.id } : {}),
-            ...(item.byExtensionId ? { byExtensionId: true, saveAs: false } : {}),
+            // Chrome reports the id of whichever extension started the download, not only ours.
+            ...(item.byExtensionId === api.runtime.id ? { byExtensionId: true, saveAs: false } : {}),
           },
           suggest,
         );
@@ -234,6 +235,14 @@ const scriptingGateway = (): ScriptingGateway => {
         ...(options?.injectImmediately ? { injectImmediately: true } : {}),
       });
       return results[0]?.result as never;
+    },
+    async executeInAllFrames(tabId, func, args) {
+      const results: ChromeNamespace[] = await api.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func,
+        args,
+      });
+      return results.map((entry) => entry?.result) as never;
     },
   };
 };

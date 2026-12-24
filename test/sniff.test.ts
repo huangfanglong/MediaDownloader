@@ -29,6 +29,25 @@ describe("media container sniffing", () => {
     expect(sniffMediaExtension(text)).toBeUndefined();
   });
 
+  it("tells the relatives of MP4 and MP3 apart", () => {
+    const iso = (brand: string): Uint8Array => new TextEncoder().encode(`\0\0\0\u0018ftyp${brand}`);
+    expect(["M4A ", "qt  ", "3gp4", "isom"].map((brand) => sniffMediaExtension(iso(brand)))).toEqual([
+      "m4a", "mov", "3gp", "mp4",
+    ]);
+    expect(sniffMediaExtension(new TextEncoder().encode("RIFF....AVI "))).toBe("avi");
+    expect(sniffMediaExtension(new TextEncoder().encode("fLaC"))).toBe("flac");
+    expect(sniffMediaExtension(new Uint8Array([0xff, 0xf1, 0x50, 0x80]))).toBe("aac");
+    expect(sniffMediaExtension(new Uint8Array([0xff, 0xfb, 0x90, 0x00]))).toBe("mp3");
+    // An ID3 tag of three bytes, followed by raw AAC: a common radio stream.
+    expect(sniffMediaExtension(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 3, 1, 2, 3, 0xff, 0xf1]))).toBe("aac");
+  });
+
+  it("keeps a planned name that says more about the same container", () => {
+    const ogg = new TextEncoder().encode("OggS");
+    expect(normalizeMediaOutputExtension("ogv", ogg, true)).toBe("ogv");
+    expect(normalizeMediaOutputExtension("mp4", ogg, true)).toBe("ogg");
+  });
+
   it("turns a text/HTML extension on real media bytes into the sniffed container", () => {
     const mp4 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
     expect(normalizeMediaOutputExtension("txt", mp4)).toBe("mp4");

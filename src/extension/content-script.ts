@@ -18,7 +18,7 @@ import { REBUILD_MESSAGES, RELAY_MESSAGES, type MediaStreamAck } from "../protoc
 import { encode } from "../protocol/serde.js";
 import type { MediaItem, PlaylistEntry } from "../core/types.js";
 import { declaredSize } from "../transfer/declared-size.js";
-import { checkRangeResponse, parseContentRange } from "../transfer/range-integrity.js";
+import { bytesForRange, checkRangeResponse, parseContentRange } from "../transfer/range-integrity.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
 import {
   PAGE_ON_MEDIA_HINTS,
@@ -83,19 +83,26 @@ export function itemFromHint(hint: PageMediaHint, pageUrl: string): MediaItem | 
 
   const headers = new Headers();
   // The page URL is the natural referer for CDN fetches; YouTube/Instagram require it in places.
-  // Treat every page-controlled header value as untrusted: no control characters, no throw.
-  const referer =
-    typeof hint.referer === "string" && hint.referer.length > 0 && !/[\r\n\0]/u.test(hint.referer)
-      ? hint.referer
-      : initiator.href;
+  // Treat every page-controlled header value as untrusted: no control characters, no throw, and
+  // only an address of the page's own site - it becomes the Referer and Origin of our requests, so
+  // a page could otherwise make them look like they come from somewhere else.
+  const ownReferer = (() => {
+    if (typeof hint.referer !== "string" || /[\r\n\0]/u.test(hint.referer)) return undefined;
+    try {
+      return new URL(hint.referer, initiator.href).origin === initiator.origin ? hint.referer : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const referer = ownReferer !== undefined && ownReferer.length > 0 ? ownReferer : initiator.href;
   try {
     headers.set("referer", referer);
   } catch {
     headers.set("referer", initiator.href);
   }
-  if (typeof hint.referer === "string") {
+  if (ownReferer !== undefined) {
     try {
-      const parsed = new URL(hint.referer, initiator.href);
+      const parsed = new URL(ownReferer, initiator.href);
       if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.origin !== "null") {
         headers.set("origin", parsed.origin);
       }
@@ -478,11 +485,14 @@ export async function handleMediaStreamRequest(
  * the page's default (same-origin) credential mode first and fall back to cookies only when the
  * server explicitly asks for authentication.
  */
-async function fetchPageResource(href: string, signal: AbortSignal): Promise<Response> {
+async function fetchPageResource(href: string, signal: AbortSignal, range?: string): Promise<Response> {
+  // A simple `bytes=a-b` range is a CORS-safelisted header, so it does not add a preflight.
+  const headers = range === undefined ? {} : { headers: { Range: range } };
   const first = await fetch(href, {
     credentials: "same-origin",
     cache: "no-store",
     signal,
+    ...headers,
   });
   if (first.ok || (first.status !== 401 && first.status !== 403)) return first;
   await first.body?.cancel?.().catch(() => undefined);
@@ -491,6 +501,7 @@ async function fetchPageResource(href: string, signal: AbortSignal): Promise<Res
       credentials: "include",
       cache: "no-store",
       signal,
+      ...headers,
     });
   } catch (error) {
     // The anonymous response was readable, but the credentialed retry was blocked by CORS (a
@@ -522,20 +533,64 @@ export async function fetchPlaylistTextInPage(
   }
 }
 
-/** Fetch a media segment with the page's credentials and CORS allowances. */
+/** Largest body one page-context segment request may bring into the tab's memory. */
+const PAGE_SEGMENT_MAX_BYTES = 16 * 1024 * 1024;
+
+/** Read a body, giving up (and stopping the transfer) as soon as it passes the limit. */
+async function readBodyWithin(response: Response, maxBytes: number): Promise<Uint8Array | undefined> {
+  const declared = Number(response.headers?.get?.("content-length") ?? Number.NaN);
+  const reader = declared > maxBytes ? undefined : response.body?.getReader?.();
+  if (declared > maxBytes) {
+    await response.body?.cancel?.().catch(() => undefined);
+    return undefined;
+  }
+  if (reader === undefined) {
+    const whole = new Uint8Array(await response.arrayBuffer());
+    return whole.byteLength > maxBytes ? undefined : whole;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const read = await reader.read();
+    if (read.done) break;
+    total += read.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(read.value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/**
+ * Fetch a media segment with the page's credentials and CORS allowances. For a byte-range segment
+ * the reply holds exactly the requested part, also when the server answers with the whole file.
+ */
 export async function fetchBytesInPage(
   href: string,
+  range?: string,
 ): Promise<{ ok: true; base64: string } | { ok: false; error: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
-    const response = await fetchPageResource(href, controller.signal);
+    const response = await fetchPageResource(href, controller.signal, range);
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > 16 * 1024 * 1024) {
-      return { ok: false, error: "segment exceeds size limit" };
-    }
-    return { ok: true, base64: bytesToBase64(bytes) };
+    const body = await readBodyWithin(response, PAGE_SEGMENT_MAX_BYTES);
+    if (body === undefined) return { ok: false, error: "segment exceeds size limit" };
+    if (range === undefined) return { ok: true, base64: bytesToBase64(body) };
+    const part = bytesForRange(range, {
+      status: response.status,
+      body,
+      contentRange: response.headers?.get?.("content-range") ?? null,
+    });
+    return part.tag === "Err" ? { ok: false, error: part.error } : { ok: true, base64: bytesToBase64(part.value) };
   } catch (error) {
     return { ok: false, error: String(error) };
   } finally {
@@ -782,9 +837,10 @@ export function installContentBridge(
       return true;
     }
     if (envelope.msg?.name === RELAY_MESSAGES.MediaBytesRequest) {
-      const data = envelope.msg.data as { url?: unknown };
+      const data = envelope.msg.data as { url?: unknown; range?: unknown };
       if (typeof data?.url !== "string" || sendResponse === undefined) return;
-      void fetchBytesInPage(data.url).then((result) => sendResponse(result));
+      const range = typeof data.range === "string" ? data.range : undefined;
+      void fetchBytesInPage(data.url, range).then((result) => sendResponse(result));
       return true;
     }
     if (envelope.msg?.name === RELAY_MESSAGES.MediaStreamRequest) {

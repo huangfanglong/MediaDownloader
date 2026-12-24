@@ -29,6 +29,7 @@ import {
   effectiveDefaultAction,
   encodeState,
   isSettingsMutationKey,
+  parseRemoteRuleset,
   pruneDownloadHistory,
   type PersistentSettings,
 } from "../src/settings/local.js";
@@ -45,7 +46,7 @@ import * as settings from "../src/settings/index.js";
 describe("local settings defaults (E22, `S_()` pretty 21060-21105)", () => {
   it("matches the proven scalar defaults", () => {
     expect(DEFAULT_SETTINGS).toMatchObject({
-      version: 1,
+      version: 2,
       default_action: "download",
       lsd: 1710169438000,
       hide_nomedia_box: true,
@@ -62,7 +63,8 @@ describe("local settings defaults (E22, `S_()` pretty 21060-21105)", () => {
       show_transient_history: true,
       ui_theme: "system",
       use_context_menu: true,
-      preferred_quality: 1080,
+      // Deviations: 1080 was never a user's choice before version 2 added a settings page.
+      preferred_quality: null,
       preferred_av_muxer: "mp4",
       popup_size: "medium",
       font_size: "default",
@@ -117,7 +119,7 @@ describe("mut-settings application (E22/§3.7: 19 keys, shipped guard semantics)
     { mutation: { hide_nomedia_box: false }, check: (s) => expect(s.hide_nomedia_box).toBe(false) },
     { mutation: { max_concurrent_downloads: 3 }, check: (s) => expect(s.max_concurrent_downloads).toBe(3) },
     { mutation: { show_desktop_notifications: false }, check: (s) => expect(s.show_desktop_notifications).toBe(false) },
-    { mutation: { preferred_quality: null }, check: (s) => expect(s.preferred_quality).toBeNull() },
+    { mutation: { preferred_quality: 1080 }, check: (s) => expect(s.preferred_quality).toBe(1080) },
     { mutation: { preferred_quality: 720 }, check: (s) => expect(s.preferred_quality).toBe(720) },
     { mutation: { always_download_as_mkv: true }, check: (s) => expect(s.preferred_av_muxer).toBe("mkv") },
     { mutation: { preview_mode: "none" }, check: (s) => expect(s.preview_mode).toBe("none") },
@@ -134,7 +136,7 @@ describe("mut-settings application (E22/§3.7: 19 keys, shipped guard semantics)
     { mutation: { subtitles_language: ["en", "de"] }, check: (s) => expect([...s.subtitle_languages]).toEqual(["en", "de"]) },
   ];
 
-  it("covers all 19 mutation keys (20 cases: preferred_quality has non-null + null)", () => {
+  it("covers all 19 mutation keys (20 cases: preferred_quality twice)", () => {
     expect(scalarCases).toHaveLength(20);
     const payloads: MutSettingsPayload[] = [{ preferred_audio_languages: [] }];
     for (const { mutation } of scalarCases) payloads.push(mutation);
@@ -161,6 +163,12 @@ describe("mut-settings application (E22/§3.7: 19 keys, shipped guard semantics)
         "subtitles_language",
       ]),
     );
+  });
+
+  it("can go back from a fixed quality to the best available one", () => {
+    const fixed = { ...createDefaultSettings(), preferred_quality: 720 };
+    const result = applySettingsMutation(fixed, { preferred_quality: null });
+    expect(result).toMatchObject({ changed: true, state: { preferred_quality: null } });
   });
 
   it("applies each mutation, reports changed, then treats the same value as a no-op", () => {
@@ -399,8 +407,32 @@ describe("whole-state serde round-trip (E22: one value in chrome.storage.local)"
     expect(decoded.history_days).toBe(0);
     expect(decoded.max_concurrent_downloads).toBe(6);
     expect(decoded.download_directory).toBe("");
-    expect(decoded.preferred_quality).toBe(1080);
+    expect(decoded.preferred_quality).toBeNull();
     expect(decoded.preferred_audio_languages).toBeInstanceOf(Set);
+  });
+
+  it("drops the built-in 1080 of versions without a settings page, but no later choice", () => {
+    const stored = (version: number, preferred_quality: number): number | null =>
+      decodeState(encodeState({ ...createDefaultSettings(), version, preferred_quality })).preferred_quality;
+    expect(stored(1, 1080)).toBeNull();
+    expect(stored(1, 720)).toBe(720);
+    expect(stored(2, 1080)).toBe(1080);
+  });
+
+  it("does not let a downloaded ruleset switch detection off", () => {
+    const blocked = domainHash("example.com");
+    const flag = behaviourHash("BLOCK_MEDIA_DETECTION");
+    const update = parseRemoteRuleset({
+      behaviours: { websites: [{ behaviour_hash: flag, domain_hash_set: [blocked] }] },
+    });
+    expect(update?.remote_behaviours.websites.get(flag)).toEqual(new Set());
+    // An earlier version may have stored such a list already.
+    const defaults = createDefaultSettings();
+    const websites = new Map(defaults.remote_behaviours.websites).set(flag, new Set([blocked]));
+    const restored = decodeState(
+      encodeState({ ...defaults, remote_behaviours: { ...defaults.remote_behaviours, websites } }),
+    );
+    expect(isFlagEnabled(restored.remote_behaviours, "BLOCK_MEDIA_DETECTION", "example.com")).toBe(false);
   });
 
   it("keeps a deliberate null quality preference", () => {

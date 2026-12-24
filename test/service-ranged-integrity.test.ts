@@ -94,17 +94,6 @@ function fakeWorker(): { probe: WorkerProbe; client: WorkerClient } {
   return { probe, client };
 }
 
-function makeService(fetchImpl: FetchLike, worker: WorkerClient): MediaDownloaderService {
-  return new MediaDownloaderService({
-    gateway: createFakeGateway(PAGE_URL, new Map()),
-    fetchImpl,
-    opfsRoot: async () => createFakeOpfs().root,
-    downloadIdFactory: () => DOWNLOAD_ID,
-    now: () => 1_700_000_000_000,
-    workerClient: worker,
-  });
-}
-
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
     if (predicate()) return;
@@ -142,12 +131,9 @@ describe("service-owned ranged response integrity", () => {
     } as never;
     const result = (await (
       service as unknown as {
-        rangedDownloadThroughWorker(
-          plan: never,
-          signal: AbortSignal,
-        ): Promise<{ tag: string; error?: string }>;
+        relay: { fetchInRanges(plan: never, signal: AbortSignal): Promise<{ tag: string; error?: string }> };
       }
-    ).rangedDownloadThroughWorker(plan, new AbortController().signal)) as { tag: string; error?: string };
+    ).relay.fetchInRanges(plan, new AbortController().signal)) as { tag: string; error?: string };
     expect(result.tag).toBe("Err");
     expect(result.error).toMatch(/range|200|advertis/i);
     expect(worker.probe.relayAborts).toBeGreaterThan(0);

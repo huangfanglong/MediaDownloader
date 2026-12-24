@@ -23,10 +23,6 @@ function boxTypeOf(chunk: Uint8Array): string {
   return new TextDecoder().decode(chunk.subarray(4, 8));
 }
 
-function fullBox(type: string, version: number, flags: number): number[] {
-  return box(type, [(version << 24) | flags, 0, 0, 0]);
-}
-
 /** A minimal fragmented-MP4 track: ftyp + moov(mvhd, trak(tkhd), mvex(trex)) + fragments. */
 function fragmentedTrack(trackId: number, fragmentTimes: number[]): Uint8Array {
   const ftyp = box("ftyp", [...encoder.encode("iso5"), ...u32(512), ...encoder.encode("iso5"), ...encoder.encode("mp41")]);
@@ -1152,13 +1148,15 @@ describe("streamed FFmpeg output", () => {
     expect(files.has("download_staged_remux.mp4")).toBe(true);
   });
 });
-describe("webm copy merge", () => {  it("stream-copies VP9/Opus tracks into WebM without transcoding", async () => {
+
+describe("webm copy merge", () => {
+  it("stream-copies VP9/Opus tracks into WebM without transcoding", async () => {
     const video = fragmentedTrack(1, [0, 1000, 2000]);
     const audio = fragmentedTrack(1, [0, 1024, 2048]);
     const videoUrl = `https://rr1---sn-x.googlevideo.com/videoplayback?itag=248&clen=${video.byteLength}`;
     const audioUrl = `https://rr1---sn-x.googlevideo.com/videoplayback?itag=251&clen=${audio.byteLength}`;
     const payloads = new Map<string, Uint8Array>([[videoUrl, video], [audioUrl, audio]]);
-    const { root, files } = createFakeOpfs();
+    const { root } = createFakeOpfs();
     const ffmpeg = fakeFfmpeg();
     const worker = new DownloadWorker({
       channel: {

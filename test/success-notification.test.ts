@@ -7,7 +7,7 @@
  * reopening the panel after a background download showed nothing.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MediaDownloaderService, type SessionState } from "../src/extension/service-worker.js";
+import type { SessionState } from "../src/extension/service-worker.js";
 import { statusPresentation } from "../src/extension/panel-status.js";
 import { buildPanelSnapshot } from "../src/extension/panel-snapshot.js";
 import {

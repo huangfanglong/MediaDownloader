@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DownloadPlan } from "../src/core/types.js";
+import { KNOWN_MEDIA_FILE_EXTENSIONS } from "../src/discovery/classify.js";
 import { validateDownloadPlan } from "../src/extension/service-worker.js";
 
 function planWithBasename(good_basename: string, subdir = "Downloads/"): DownloadPlan {
@@ -20,6 +21,16 @@ function planWithBasename(good_basename: string, subdir = "Downloads/"): Downloa
     cache: "default",
   };
 }
+
+describe("download-plan extension validation", () => {
+  it("accepts every file type detection can offer", () => {
+    const refused = [...KNOWN_MEDIA_FILE_EXTENSIONS].filter(
+      (extension) => validateDownloadPlan({ ...planWithBasename("clip"), extension }) !== undefined,
+    );
+    expect(refused).toEqual([]);
+    expect(validateDownloadPlan({ ...planWithBasename("clip"), extension: "exe" })).toBe("Unsupported output extension");
+  });
+});
 
 describe("download-plan filename validation", () => {
   it("accepts ellipses and internal dots from ordinary video titles", () => {

@@ -3,9 +3,9 @@ import {
   HLS_NOT_VALID,
   HLS_PARSE_ERROR,
   LIVE_WINDOW_MS,
+  closestHeightIndex,
   defaultPreviewVariant,
   durationOf,
-  decodeCharacterCodedManifest,
   isSubtitleUri,
   parseAttributes,
   parsePlaylist,
@@ -317,6 +317,35 @@ describe("master playlist filter + ordering (F12/F14)", () => {
   });
 });
 
+describe("playlists the original rejected or misjudged", () => {
+  const master = (codecs: string[]): string =>
+    ["#EXTM3U", ...codecs.map((codec, index) => `#EXT-X-STREAM-INF:BANDWIDTH=${index + 1}000,CODECS="${codec}"\n${index}.m3u8`)].join("\n");
+
+  it("accepts a radio playlist that has audio variants only", () => {
+    const radio = parsePlaylist(master(["mp4a.40.2", "mp4a.40.5"]), HLS_MASTER_URL);
+    expect(radio.kind === "master" && radio.variants.map((entry) => entry.demuxer)).toEqual(["m4a", "m4a"]);
+    // Next to video they are a fallback for bad connections, not a choice.
+    const film = parsePlaylist(master(["mp4a.40.2", "avc1.4d401f,mp4a.40.2"]), HLS_MASTER_URL);
+    expect(film.kind === "master" && film.variants.map((entry) => entry.demuxer)).toEqual(["mp4"]);
+  });
+
+  it("calls a stream live when its beginning is gone, not when only the end marker is missing", () => {
+    const live = (extra: string, end = ""): unknown => {
+      const parsed = parsePlaylist(`#EXTM3U\n${extra}#EXTINF:6,\na.ts\n${end}`, HLS_MEDIA_URL);
+      return parsed.kind === "media" && parsed.isLive;
+    };
+    expect(live("#EXT-X-MEDIA-SEQUENCE:812\n")).toBe(true);
+    expect(live("#EXT-X-MEDIA-SEQUENCE:812\n", "#EXT-X-ENDLIST\n")).toBe(false);
+    expect(live("#EXT-X-MEDIA-SEQUENCE:0\n")).toBe(false);
+  });
+
+  it("picks the closest height that is not above the wanted one", () => {
+    const heights = [2160, 1440, 720, 480];
+    const picked = (wanted?: number): number | undefined => heights[closestHeightIndex(heights, wanted)];
+    expect([picked(), picked(1440), picked(1080), picked(360)]).toEqual([2160, 1440, 720, 480]);
+  });
+});
+
 describe("variant selection helpers (F14/F15)", () => {
   it("sortVariants orders by height then bandwidth", () => {
     const sorted = sortVariants([variant(480, 500), variant(1080, 100), variant(1080, 900)]);
@@ -394,6 +423,11 @@ describe("audio rendition selection (F13)", () => {
   it("'original' resolves to the last rendition with a URI when no default exists (shipped quirk)", () => {
     const renditions = [rendition("English", "en", false, "audio/en.m3u8"), rendition("French", "fr", false, "audio/fr.m3u8")];
     expect(selectAudioRendition(renditions, { strategy: "original", languages: [] })?.language).toBe("fr");
+  });
+
+  it("has nothing to add when the default audio is already part of the video", () => {
+    const renditions = [rendition("Deutsch", "de", false, "audio/de.m3u8"), rendition("English", "en", true, undefined)];
+    expect(selectAudioRendition(renditions, { strategy: "original", languages: [] })).toBeUndefined();
   });
 
   it("user_language tries exact matches then base-language matches", () => {

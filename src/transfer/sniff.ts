@@ -27,12 +27,37 @@ function hasMp4Box(bytes: Uint8Array, offset: number): boolean {
   return box === "ftyp" || box === "moov" || box === "mdat" || box === "free" || box === "skip";
 }
 
+/** ISO base media files share one structure; the major brand says which kind of file it is. */
+function isoMediaExtension(bytes: Uint8Array): string {
+  const brand = ascii(bytes, 4, 4) === "ftyp" ? ascii(bytes, 8, 4) : "";
+  if (brand === "M4A " || brand === "M4B ") return "m4a";
+  if (brand === "qt  ") return "mov";
+  if (/^3g[a-z0-9]/u.test(brand)) return "3gp";
+  return "mp4";
+}
+
+/**
+ * Names that describe the same container. The sniffer only knows the container, so a more specific
+ * planned name from the same group (`.ogv`, `.m4v`, `.mpg`) is kept instead of being replaced.
+ */
+const SAME_CONTAINER: readonly ReadonlySet<string>[] = [
+  new Set(["mp4", "m4v", "f4v"]),
+  new Set(["m4a", "mp4"]),
+  new Set(["3gp", "3g2"]),
+  new Set(["ogg", "oga", "ogv", "ogm", "opus"]),
+  new Set(["mkv", "mka"]),
+  new Set(["ts", "m2ts", "mts", "m2t"]),
+];
+
+const sameContainer = (left: string, right: string): boolean =>
+  left === right || SAME_CONTAINER.some((group) => group.has(left) && group.has(right));
+
 /** Sniff one of the containers the browser/worker can produce. */
 export function sniffMediaExtension(bytes: Uint8Array): string | undefined {
   if (bytes.length === 0) return undefined;
 
   // ISO BMFF / fragmented MP4.
-  if (hasMp4Box(bytes, 0)) return "mp4";
+  if (hasMp4Box(bytes, 0)) return isoMediaExtension(bytes);
 
   // Ebml (WebM and Matroska share the magic; DocType distinguishes them).
   if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
@@ -47,7 +72,17 @@ export function sniffMediaExtension(bytes: Uint8Array): string | undefined {
   if (ascii(bytes, 0, 3) === "FLV") return "flv";
   if (ascii(bytes, 0, 4) === "OggS") return "ogg";
   if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WAVE") return "wav";
-  if (ascii(bytes, 0, 3) === "ID3") return "mp3";
+  if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "AVI ") return "avi";
+  if (ascii(bytes, 0, 4) === "fLaC") return "flac";
+  if (ascii(bytes, 0, 3) === "ID3") {
+    // An ID3 tag can precede any audio stream; what follows it decides. Its size is stored as four
+    // 7-bit bytes after the 6-byte header start.
+    const size = [6, 7, 8, 9].reduce((sum, index) => (sum << 7) | ((bytes[index] ?? 0) & 0x7f), 0);
+    const after = sniffMediaExtension(bytes.subarray(10 + size));
+    return after === "aac" || after === "flac" ? after : "mp3";
+  }
+  // ADTS (raw AAC) uses the MPEG audio sync word with layer bits 00, which MP3 never has.
+  if (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xf6) === 0xf0) return "aac";
   if (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0) return "mp3";
 
   return undefined;
@@ -63,9 +98,7 @@ export function normalizeMediaOutputExtension(
   if (!preferSniffed && isMediaOutputExtension(normalized)) return normalized;
   const sniffed = sniffMediaExtension(bytes);
   if (sniffed !== undefined && isMediaOutputExtension(sniffed)) {
-    // Keep the explicit transport-stream spelling; sniffing only knows "ts".
-    if (normalized === "m2ts" && sniffed === "ts") return normalized;
-    return sniffed;
+    return isMediaOutputExtension(normalized) && sameContainer(normalized, sniffed) ? normalized : sniffed;
   }
   return isMediaOutputExtension(normalized) ? normalized : "mp4";
 }

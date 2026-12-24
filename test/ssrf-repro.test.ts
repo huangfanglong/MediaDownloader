@@ -25,8 +25,6 @@ import { parsePlaylist } from "../src/manifests/hls.js";
 import { buildSegmentRequests } from "../src/transfer/assemble.js";
 import { createFakeOpfs, createFetch } from "./helpers/transfer-fakes.js";
 
-const encoder = new TextEncoder();
-
 /** Public-origin manifest that `manifestEnrichmentAllowed` would happily bless. */
 const MANIFEST_URL = "https://cdn.example.com/stream/master.m3u8?token=page-signed&sig=abc123";
 

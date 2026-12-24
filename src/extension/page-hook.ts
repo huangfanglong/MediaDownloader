@@ -691,7 +691,8 @@ function pageRenderedQuality(document: Document): RenderedQuality | undefined {
 
 const HLS_PAGE_PROBE_TIMEOUT_MS = 4000;
 const HLS_PAGE_PROBE_MANIFEST_MAX = 8 * 1024 * 1024;
-const HLS_PAGE_PROBE_SEGMENT_MAX = 3 * 1024 * 1024;
+/** The picture size is in the first key frame; reading more of the segment only costs traffic. */
+const HLS_PAGE_PROBE_SEGMENT_MAX = 512 * 1024;
 interface HlsPageQuality { width: number; height: number; bitrate?: number }
 const hlsPageQualityCache = new Map<string, { at: number; quality?: HlsPageQuality }>();
 const HLS_PAGE_QUALITY_CACHE_MAX = 100;
@@ -805,13 +806,17 @@ async function pageHlsQuality(
       }
     } else if (parsed.kind === "media") {
       const segment = parsed.segments[0];
-      if (segment !== undefined) {
+      // The probe reads MPEG-TS only: fragmented MP4 and encrypted segments cannot answer it.
+      if (segment !== undefined && segment.map === undefined && parsed.encryption === undefined) {
         const segmentBytes = await fetchPageBytes(segment.uri.href, fetchImpl, HLS_PAGE_PROBE_SEGMENT_MAX);
         const dimensions = segmentBytes !== undefined ? probeMpegTsVideoSize(segmentBytes) : undefined;
         if (dimensions !== undefined) {
           const duration = segment.duration;
           const bitrate =
-            segmentBytes !== undefined && duration !== undefined && duration > 0
+            segmentBytes !== undefined &&
+            segmentBytes.byteLength < HLS_PAGE_PROBE_SEGMENT_MAX &&
+            duration !== undefined &&
+            duration > 0
               ? Math.round((segmentBytes.byteLength * 8) / duration)
               : undefined;
           quality = {

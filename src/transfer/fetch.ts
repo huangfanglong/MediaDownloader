@@ -204,13 +204,33 @@ export interface DnrRequestHeader {
   value: string;
 }
 
+/** `chrome.tabs.TAB_ID_NONE`: matches only requests that do not come from a tab. */
+export const NO_TAB_ID = -1;
+
+/**
+ * Which requests a replay rule may touch.
+ *
+ * Session rules apply to the whole browser unless they are narrowed. An unscoped rule rewrote the
+ * Origin/Referer/Sec-Fetch-Site of every site's fetches to the media host while a download ran, so
+ * a hostile page's cross-site request looked like the media site's own. Downloads are fetched by
+ * the offscreen worker or the service worker, which have no tab, so every rule is limited to
+ * those requests - and to this extension's own ones when its id is known, because a website's
+ * service worker has no tab either.
+ */
+export interface DnrRequestScope {
+  tabIds: [typeof NO_TAB_ID];
+  initiatorDomains?: [string];
+}
+
 export interface DnrRule {
   id: number;
   priority: 1;
   action: { type: "modifyHeaders"; requestHeaders: DnrRequestHeader[] };
-  condition:
+  condition: (
     | { urlFilter: string; resourceTypes: ["xmlhttprequest"] }
-    | { regexFilter: string; resourceTypes: ["xmlhttprequest"] };
+    | { regexFilter: string; resourceTypes: ["xmlhttprequest"] }
+  ) &
+    DnrRequestScope;
 }
 
 export interface BuildDnrRuleInput {
@@ -221,6 +241,8 @@ export interface BuildDnrRuleInput {
   exactUrl?: string;
   /** Origin-wide scope for one media host, e.g. every manifest and segment on that host. */
   origin?: string;
+  /** Host of the only initiator the rule may match (`chrome.runtime.id` for our own requests). */
+  initiatorDomain?: string;
   headers: HeaderSource;
 }
 
@@ -231,7 +253,7 @@ export interface CorsResponseRule {
     type: "modifyHeaders";
     responseHeaders: Array<{ operation: "set"; header: string; value: string }>;
   };
-  condition: { regexFilter: string; resourceTypes: ["xmlhttprequest"] };
+  condition: { regexFilter: string; resourceTypes: ["xmlhttprequest"]; tabIds: [number] };
 }
 
 /**
@@ -240,13 +262,15 @@ export interface CorsResponseRule {
  * The page fetch is the last resort for hosts that reject the worker request, but public CDNs often
  * answer with `Access-Control-Allow-Origin: *`, which a credentialed fetch cannot use. The page is
  * already allowed to fetch the URL with its own cookies; only the browser's read-back check needs
- * the exact origin and credentials allowance. Scope the change to one URL so it cannot affect any
- * other response.
+ * the exact origin and credentials allowance. Scope the change to one URL in one tab so it cannot
+ * affect any other response, including the same URL requested by another site.
  */
 export function buildCorsResponseRule(input: {
   id: number;
   exactUrl: string;
   origin: string;
+  /** The tab whose page performs the fallback request. */
+  tabId: number;
 }): CorsResponseRule {
   return {
     id: input.id,
@@ -256,11 +280,14 @@ export function buildCorsResponseRule(input: {
       responseHeaders: [
         { operation: "set", header: "access-control-allow-origin", value: input.origin },
         { operation: "set", header: "access-control-allow-credentials", value: "true" },
+        // Without this the page cannot check that a byte-range reply is the part it asked for.
+        { operation: "set", header: "access-control-expose-headers", value: "content-range, content-length" },
       ],
     },
     condition: {
       regexFilter: `^${escapeDnrRegex(input.exactUrl)}$`,
       resourceTypes: ["xmlhttprequest"],
+      tabIds: [input.tabId],
     },
   };
 }
@@ -293,12 +320,16 @@ export function buildDnrRule(input: BuildDnrRuleInput): DnrRule {
     requestHeaders.push({ operation: "set", header, value });
   }
   const resourceTypes = ["xmlhttprequest"] as ["xmlhttprequest"];
+  const scope: DnrRequestScope = {
+    tabIds: [NO_TAB_ID],
+    ...(input.initiatorDomain === undefined ? {} : { initiatorDomains: [input.initiatorDomain] }),
+  };
   const condition: DnrRule["condition"] =
     input.exactUrl !== undefined
-      ? { regexFilter: `^${escapeDnrRegex(input.exactUrl)}$`, resourceTypes }
+      ? { regexFilter: `^${escapeDnrRegex(input.exactUrl)}$`, resourceTypes, ...scope }
       : input.origin !== undefined
-        ? { regexFilter: `^${escapeDnrRegex(input.origin)}(?:/|$)`, resourceTypes }
-      : { urlFilter: urlFilterFor(input.dir ?? ""), resourceTypes };
+        ? { regexFilter: `^${escapeDnrRegex(input.origin)}(?:/|$)`, resourceTypes, ...scope }
+        : { urlFilter: urlFilterFor(input.dir ?? ""), resourceTypes, ...scope };
   return {
     id: input.id,
     priority: 1,
@@ -349,6 +380,10 @@ export interface FetchBytesResult {
   headers?: { get(name: string): string | null };
   /** Final URL after redirects when the fetch surface reports it. */
   finalUrl?: string;
+  /** Full size the server declared, also when only the start of the body was read. */
+  totalBytes?: number;
+  /** The body was cut off at `stopAfterBytes`. */
+  truncated?: boolean;
 }
 
 function responseTotalBytes(response: FetchResponseLike): number | undefined {
@@ -366,10 +401,14 @@ export interface FetchBytesOptions {
   timeoutMs?: number;
   /** Abort once the body exceeds this many bytes (defends against hostile manifests). */
   maxBytes?: number;
+  /** Succeed with just the start of the body once this many bytes arrived, and stop the transfer. */
+  stopAfterBytes?: number;
   /** Cancels the fetch and the body read. Combined with `init.signal` when both are present. */
   signal?: AbortSignal;
   /** Redirect handling; automatic callers pass `"error"` so a request cannot leave the gated URL. */
   redirect?: RequestRedirect;
+  /** Checks the address a redirect led to before any of the body is read. */
+  acceptUrl?: (finalUrl: string) => boolean;
   /** Write chunks to a consumer instead of retaining and concatenating the complete body. */
   onChunk?: (chunk: Uint8Array) => void | Promise<void>;
   /** Full response size from Content-Range or Content-Length, before body streaming begins. */
@@ -491,6 +530,10 @@ async function fetchBytesAttempt(
   if (!response.ok)
     return err(otherError(`Unkown failure - status ${response.status}`));
   if (response.body === null) return err(otherError("No body"));
+  if (options.acceptUrl !== undefined && response.url && !options.acceptUrl(response.url)) {
+    await response.body.getReader().cancel?.().catch(() => undefined);
+    return err(otherError("redirected to an address that is not allowed"));
+  }
 
   const totalBytes = responseTotalBytes(response);
   const timeoutMs = options.timeoutMs ?? BODY_READ_TIMEOUT_MS;
@@ -498,6 +541,7 @@ async function fetchBytesAttempt(
   const chunks: Uint8Array[] = [];
   let total = 0;
   let completed = false;
+  let truncated = false;
   // Every early exit - abort, read timeout, byte cap, a failing chunk consumer or size callback,
   // a failed read - releases the response body here. Otherwise the error path leaves the stream
   // (and the network request behind it) live after the transfer already stopped using it.
@@ -527,9 +571,13 @@ async function fetchBytesAttempt(
         if (options.onChunk !== undefined) await options.onChunk(value);
         else chunks.push(value);
         options.onBytes?.(total, totalBytes);
+        if (options.stopAfterBytes !== undefined && total >= options.stopAfterBytes) {
+          truncated = true;
+          break;
+        }
       }
     }
-    completed = true;
+    completed = !truncated;
   } finally {
     if (!completed) await release();
   }
@@ -539,6 +587,8 @@ async function fetchBytesAttempt(
     status: response.status,
     ...(response.headers === undefined ? {} : { headers: response.headers }),
     ...(typeof response.url === "string" && response.url !== "" ? { finalUrl: response.url } : {}),
+    ...(totalBytes === undefined ? {} : { totalBytes }),
+    ...(truncated ? { truncated } : {}),
   });
 }
 

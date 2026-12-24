@@ -213,6 +213,7 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
     },
     scripting: {
       executeInTab: async () => ({ title: "Test Page", thumbnail: undefined }) as never,
+      executeInAllFrames: async () => [],
       executeFilesInTab: async (tabId, files) => {
         injectedFiles.push({ tabId, files: [...files] });
       },

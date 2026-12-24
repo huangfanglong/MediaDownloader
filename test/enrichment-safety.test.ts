@@ -8,8 +8,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { MediaDownloaderService } from "../src/extension/service-worker.js";
 import { DownloadWorker } from "../src/extension/download-worker.js";
 import { WorkerClient } from "../src/extension/worker-client.js";
-import { Channel } from "../src/protocol/channels.js";
-import type { Envelope } from "../src/extension/gateways.js";
 import type { FetchInitLike, FetchLike, FetchResponseLike } from "../src/transfer/fetch.js";
 import { createFakeOpfs } from "./helpers/transfer-fakes.js";
 import {
@@ -192,6 +190,23 @@ describe("nested HLS enrichment safety", () => {
     expect(probe).toBeDefined();
     expect(probe?.headers.get("authorization")).toBeNull();
     service.stop();
+  });
+
+  it("reads no media segment it cannot learn anything from", async () => {
+    const mediaUrl = "https://cdn.test/media.m3u8";
+    const segmentsAskedFor = async (playlist: string): Promise<Array<string | null>> => {
+      const { gateway, service, calls } = harness((url) => textBody(url === mediaUrl ? playlist : "segment"));
+      await service.start();
+      await sniffManifest(gateway, mediaUrl);
+      service.stop();
+      return calls.filter((call) => call.url !== mediaUrl).map((call) => call.headers.get("range"));
+    };
+    // Fragmented MP4 has its picture size in the init section; encrypted data cannot be read at all.
+    expect(await segmentsAskedFor(fmp4MediaPlaylist)).toEqual([]);
+    expect(await segmentsAskedFor('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k"\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST')).toEqual([]);
+    expect(await segmentsAskedFor("#EXTM3U\n#EXTINF:6,\n#EXT-X-BYTERANGE:9000000@100\na.ts\n#EXT-X-ENDLIST")).toEqual([
+      `bytes=100-${100 + 512 * 1024 - 1}`,
+    ]);
   });
 
   it("refuses enrichment when the manifest fetch ended at a private-network URL", async () => {

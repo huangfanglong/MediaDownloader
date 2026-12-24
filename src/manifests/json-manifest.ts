@@ -50,6 +50,8 @@ export interface JsonMediaManifest {
     duration: MediaDuration;
     hasDrm: boolean;
     mediaSequence: 0;
+    /** These documents list the whole media. */
+    isLive: false;
   };
   /** Metadata of the selected track, for playlist-entry quality display. */
   track: JsonManifestTrack;
@@ -321,7 +323,7 @@ export function parseJsonMediaManifest(
       ? declared.reduce((sum, segment) => sum + (segment.duration ?? 0), 0)
       : (track.duration ?? "unknown");
   return ok({
-    playlist: { kind: "media", segments, duration, hasDrm, mediaSequence: 0 },
+    playlist: { kind: "media", segments, duration, hasDrm, mediaSequence: 0, isLive: false },
     track,
   });
 }

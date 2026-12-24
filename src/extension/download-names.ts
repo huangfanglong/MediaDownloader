@@ -13,7 +13,7 @@ export interface PendingDownloadItem {
   id?: number;
   /** Blob URL, when Chrome provides it on the filename event. */
   url?: string;
-  /** Our own extension initiated the download (blob URLs only). */
+  /** This extension started the download; false for the user's and other extensions' downloads. */
   byExtensionId?: boolean;
   /** Name Chrome proposed; only logged, never used. */
   filename: string;
@@ -29,7 +29,11 @@ export class PendingDownloadNames {
     this.trim();
   }
 
-  /** Register the name against the download id returned by `chrome.downloads.download`. */
+  /**
+   * Register the name against the download id returned by `chrome.downloads.download`. When the
+   * filename event already consumed the URL entry there is nothing left to link; adding the name
+   * again would leave a stale entry for some later download to pick up.
+   */
   addId(id: number, filename: string, url?: string): void {
     const linked =
       (url !== undefined
@@ -38,7 +42,7 @@ export class PendingDownloadNames {
       this.entries.find((entry) => entry.id === undefined && entry.filename === filename);
     if (linked !== undefined) {
       linked.id = id;
-    } else {
+    } else if (url === undefined) {
       this.remove((entry) => entry.id === id);
       this.entries.push({ id, filename });
     }
@@ -62,6 +66,9 @@ export class PendingDownloadNames {
     if (item.url !== undefined) {
       const index = this.entries.findIndex((entry) => entry.url === item.url);
       if (index >= 0) return this.entries.splice(index, 1)[0]?.filename;
+      // The event names its URL and it is not one we registered: guessing by order here handed our
+      // pending name to another extension's download.
+      return undefined;
     }
     if (item.byExtensionId !== true) return undefined;
     // FIFO: the oldest still-pending name belongs to the earliest download, matching the order in

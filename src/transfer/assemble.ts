@@ -17,11 +17,7 @@
  *    (both with ratio `>= 5`) is `percentage_incomplete` (download_worker lines 2223-2273).
  */
 import { err, ok, type Result } from "../core/option.js";
-import {
-  otherFailureReason,
-  type EndingReason,
-  type MediaDuration,
-} from "../core/types.js";
+import { otherFailureReason, type EndingReason } from "../core/types.js";
 
 // ---------------------------------------------------------------------------
 // Segment model (mirrors the parsed manifest shape, snake_case fields included)

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   convertArgs,
+  FfmpegAbortedError,
   FfmpegInputTooLargeError,
   FfmpegOutputTooLargeError,
   FfmpegRunner,
@@ -8,6 +9,7 @@ import {
   MAX_FFMPEG_OUTPUT_BYTES,
   mergeArgs,
   mp3Args,
+  remuxTsArgs,
   type FfmpegJob,
 } from "../src/transfer/ffmpeg.js";
 
@@ -22,6 +24,9 @@ const ffmpegState = vi.hoisted(() => ({
   readResult: new Uint8Array([1]),
   failLoadNext: false,
   loadCalls: 0,
+  /** Set by a running job; `terminate()` calls it, the way ending the worker rejects its calls. */
+  stopJob: undefined as (() => void) | undefined,
+  hang: false,
 }));
 
 vi.mock("@ffmpeg/ffmpeg", () => ({
@@ -60,8 +65,12 @@ vi.mock("@ffmpeg/ffmpeg", () => ({
       ffmpegState.execArgs.push(args);
       ffmpegState.active += 1;
       ffmpegState.maxActive = Math.max(ffmpegState.maxActive, ffmpegState.active);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      ffmpegState.active -= 1;
+      await new Promise<void>((resolve, reject) => {
+        ffmpegState.stopJob = () => reject(new Error("called FFmpeg.terminate()"));
+        if (!ffmpegState.hang) setTimeout(resolve, 10);
+      }).finally(() => {
+        ffmpegState.active -= 1;
+      });
       if (ffmpegState.failNext) {
         ffmpegState.failNext = false;
         return 1;
@@ -75,7 +84,9 @@ vi.mock("@ffmpeg/ffmpeg", () => ({
 
     async deleteFile(): Promise<void> {}
 
-    terminate(): void {}
+    terminate(): void {
+      ffmpegState.stopJob?.();
+    }
   },
 }));
 import { applyOutputFormat, normalizeOutputFormat } from "../src/plan/output-format.js";
@@ -103,7 +114,33 @@ describe("ffmpeg argument builders", () => {
   });
 });
 
+describe("ffmpeg copy jobs", () => {
+  it("take the video and audio streams only, never the timed metadata of a live recording", () => {
+    // `-map 0` also selected the ID3 data stream many TS files have; MP4 and MKV refuse it.
+    for (const args of [remuxTsArgs("in.m2ts", "out.mp4"), convertArgs("in.m2ts", "out.mkv", "mkv", false)]) {
+      const maps = args.flatMap((arg, index) => (arg === "-map" ? [args[index + 1]] : []));
+      expect(maps).toEqual(["0:v?", "0:a?"]);
+      expect(args).toContain("copy");
+    }
+  });
+});
+
 describe("ffmpeg job scheduling", () => {
+  it("stops a running job when it is cancelled and loads a fresh core for the next one", async () => {
+    const runner = new FfmpegRunner("https://extension.test/vendor/");
+    const cancel = new AbortController();
+    const job: FfmpegJob = { inputs: [], args: ["out.mp4"], outputName: "out.mp4" };
+    ffmpegState.hang = true;
+    const running = runner.run({ ...job, signal: cancel.signal });
+    await vi.waitFor(() => expect(ffmpegState.active).toBe(1));
+    ffmpegState.hang = false;
+    ffmpegState.loadCalls = 0;
+    cancel.abort();
+    await expect(running).rejects.toBeInstanceOf(FfmpegAbortedError);
+    await expect(runner.run(job)).resolves.toEqual(new Uint8Array([1]));
+    expect(ffmpegState.loadCalls).toBe(1);
+  });
+
   it("runs one job at a time on a shared runner", async () => {
     ffmpegState.active = 0;
     ffmpegState.maxActive = 0;

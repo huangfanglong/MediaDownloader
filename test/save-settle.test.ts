@@ -7,13 +7,11 @@
  * resolve the wait.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MediaDownloaderService, type SessionState } from "../src/extension/service-worker.js";
 import { MSG, makeContentToServiceEnvelope } from "../src/protocol/messages.js";
 import {
   createHarness,
   doDownloadEnvelope,
   fmp4MediaPlaylist,
-  masterPlaylist,
   sniffDetails,
 } from "./helpers/service-harness.js";
 

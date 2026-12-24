@@ -171,7 +171,6 @@ export const FIXTURE_BLOCKED_INITIATOR_HOSTS = [
 export const FIXTURE_SEND_HEADERS_TTL_MS = 600_000;
 export const FIXTURE_SMALL_FILE_THRESHOLD_BYTES = 500_000;
 export const FIXTURE_INITIATOR_SUPPRESSION_THRESHOLD_BYTES = 20_000_000;
-export const FIXTURE_SAME_TYPE_ITEM_CAP = 10;
 export const FIXTURE_FIFO_DISCOVERED_ITEM_CAP = 30;
 
 /** Regexes that drive dispatch/rejection, as [source, flags] pairs (D9/D10). */

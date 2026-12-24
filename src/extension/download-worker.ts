@@ -15,16 +15,22 @@ import { MSG, type DownloadProgressPayload } from "../protocol/messages.js";
 import { RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
 import { decode } from "../protocol/serde.js";
 import type { BroadcastChannelLike } from "./gateways.js";
-import type { DownloadPlan, DownloadProgress, TransferOutcome } from "../core/types.js";
+import type { DownloadPlan, DownloadProgress, IncompleteReason, TransferOutcome } from "../core/types.js";
 import {
   PROGRESS_INTERVAL_MS,
+  TransferStrategy,
   httpFailureReason,
   isHlsStrategy,
   otherFailureReason,
 } from "../core/types.js";
 import { IN_PROGRESS_PERCENT_MAX, percentFromBytes, percentFromRatio } from "../core/progress.js";
 import { err, ok, type Result } from "../core/option.js";
-import { MAX_HLS_MANIFEST_BYTES, parsePlaylist } from "../manifests/hls.js";
+import {
+  MAX_HLS_MANIFEST_BYTES,
+  closestHeightIndex,
+  parsePlaylist,
+  selectAudioRendition,
+} from "../manifests/hls.js";
 import { looksLikeJsonText, parseJsonMediaManifest } from "../manifests/json-manifest.js";
 import {
   MIN_OUTPUT_BYTES,
@@ -36,20 +42,29 @@ import {
 } from "../transfer/assemble.js";
 import type { HlsInitSegment, HlsSegment as TransferSegment, SegmentDescriptor } from "../transfer/assemble.js";
 import type { HlsSegment as ParsedSegment } from "../manifests/hls.js";
-import { headersForPlan, fetchBytes, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
+import {
+  headersForPlan,
+  fetchBytes,
+  scopedHeadersFor,
+  type FetchBytesOptions,
+  type FetchLike,
+} from "../transfer/fetch.js";
 import { resolveTransferLimits, type TransferLimits } from "../transfer/limits.js";
 import {
   convertArgs,
   defaultVendorBase,
+  FfmpegAbortedError,
   FfmpegInputTooLargeError,
   FfmpegOutputTooLargeError,
   FfmpegStagingUnavailableError,
   FfmpegRunner,
   mergeArgs,
   mp3Args,
+  remuxTsArgs,
   type FfmpegJob,
   type FfmpegRunnerLike,
 } from "../transfer/ffmpeg.js";
+import { bytesForRange, parseByteRange } from "../transfer/range-integrity.js";
 import { declaredSize, fetchRanged, isRangeBoundCdn } from "../transfer/ranged.js";
 import { endingReasonToMessage } from "../transfer/save.js";
 import { muxFragmentedMp4ToSink } from "../transfer/mux-fmp4.js";
@@ -57,6 +72,7 @@ import { normalizeMediaOutputExtension } from "../transfer/sniff.js";
 import {
   DEFAULT_SEGMENT_CONCURRENCY,
   abortedError,
+  otherError,
   sleepWithAbort,
   withSegmentRetry,
   withManifestRetry,
@@ -69,6 +85,7 @@ import {
   openOpfsRoot,
   openStagedFile,
   purgeStaging,
+  removeAbandonedFile,
   removeStagedFile,
   STAGING_DIRECTORY,
   type OpfsRoot,
@@ -78,6 +95,17 @@ import {
 /** Segment fetch concurrency proven in the original (semaphore 4, 1 when throttled). */
 export const SEGMENT_CONCURRENCY = DEFAULT_SEGMENT_CONCURRENCY;
 export const THROTTLED_SEGMENT_CONCURRENCY = 1;
+
+/** Largest whole file accepted in reply to a byte-range segment request that ignored the range. */
+const MAX_UNRANGED_FILE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Containers whose usual codecs MP4 can store as they are. Repackaging them is instant and lossless,
+ * so it is tried before re-encoding.
+ */
+const MP4_FRIENDLY_SOURCES: ReadonlySet<string> = new Set([
+  "3g2", "3gp", "f4v", "flv", "m2t", "m2ts", "m4a", "m4v", "mkv", "mov", "mts", "ts",
+]);
 
 /** In-browser transcode budget: beyond this, VP8/x264 conversion is far slower than a download. */
 const MAX_TRANSCODE_SECONDS = 180;
@@ -127,6 +155,40 @@ interface ConversionInput {
 }
 
 type TrackProgress = (fetchedBytes: number, totalBytes?: number) => void;
+
+/**
+ * A requested format this plan can never produce, checked before anything is downloaded. WebM is
+ * only ever a stream copy (the bundled encoder is far too slow for it), so it needs a WebM source;
+ * HLS is assembled as MP4 or MPEG-TS.
+ */
+function impossibleFormat(plan: DownloadPlan): string | undefined {
+  if (plan.output_format !== "webm") return undefined;
+  if (isHlsStrategy(plan.strategy)) return "WebM is not available for this stream; choose MP4, MKV or Auto";
+  return (plan.source_demuxer ?? extensionForUrl(plan.url)) === "webm"
+    ? undefined
+    : "WebM output needs a WebM source; choose a WebM quality or keep Auto";
+}
+
+/** What one HLS transfer shares between its playlists. */
+interface HlsContext {
+  /** Collects why the output is not the whole media. */
+  gaps: IncompleteReason[];
+  /** Text of the plan's own playlist when it was already read to resolve the plan. */
+  playlist?: string;
+}
+
+/** One reason for the whole file: missing parts outrank a live window, tracks are added up. */
+function mergeGaps(gaps: readonly IncompleteReason[]): IncompleteReason | undefined {
+  const missing = gaps.filter((gap) => gap.kind === "missing_segments");
+  if (missing.length === 0) return gaps[0];
+  const seconds = Math.max(...missing.map((gap) => gap.seconds ?? 0));
+  return {
+    kind: "missing_segments",
+    missing: missing.reduce((sum, gap) => sum + gap.missing, 0),
+    total: missing.reduce((sum, gap) => sum + gap.total, 0),
+    ...(seconds > 0 ? { seconds } : {}),
+  };
+}
 
 export class DownloadWorker {
   private readonly deps: DownloadWorkerDeps;
@@ -493,6 +555,40 @@ export class DownloadWorker {
     return ok(fetched.value.bytes);
   }
 
+  /**
+   * Fetch a media file the user asked for, following a redirect when there is one.
+   *
+   * The first request carries the page's captured headers and therefore may not be redirected: a
+   * redirect would forward them to another host. A player URL that answers with a redirect then
+   * fails like a network error, so it is requested once more without those headers, the way the
+   * page's own player does, and the address it ends at is checked before the body is read.
+   */
+  private async fetchDirect(
+    url: URL,
+    captureOrigin: string,
+    headers: Headers,
+    nothingReceived: () => boolean,
+    options: Pick<FetchBytesOptions, "signal" | "onChunk" | "onTotalSize">,
+  ): ReturnType<typeof fetchBytes> {
+    const first = await fetchBytes(
+      this.deps.fetchImpl,
+      url.href,
+      { headers },
+      { ...options, redirect: "error" },
+    );
+    if (first.tag === "Ok" || first.error.kind !== "other" || !nothingReceived()) return first;
+    return fetchBytes(
+      this.deps.fetchImpl,
+      url.href,
+      { headers: new Headers() },
+      {
+        ...options,
+        redirect: "follow",
+        acceptUrl: (finalUrl) => isSafeManifestChildUrl(new URL(finalUrl), captureOrigin),
+      },
+    );
+  }
+
   /** Revoke the blob URL and remove the OPFS entry of a staged intermediate. */
   private async cleanupStagedTransfer(
     root: OpfsRoot,
@@ -533,6 +629,8 @@ export class DownloadWorker {
     const onChunk = async (chunk: Uint8Array): Promise<void> => {
       if (staged === undefined) {
         extension = normalizeMediaOutputExtension(extension, chunk, true);
+        // Same spelling as assembled HLS streams: `.ts` is also a source-code extension.
+        if (extension === "ts") extension = "m2ts";
         staged = await createStagedFile(root, `${plan.download_id}.${extension}`);
       }
       await staged.append(chunk);
@@ -564,12 +662,11 @@ export class DownloadWorker {
         }
       } else {
         const directUrl = plan.url.href;
-        let fetched = await fetchBytes(
-          this.deps.fetchImpl,
-          directUrl,
-          { headers: scopedHeaders },
-          { signal, onChunk, onTotalSize, redirect: "error" },
-        );
+        let fetched = await this.fetchDirect(plan.url, captureOrigin, scopedHeaders, () => total === 0, {
+          signal,
+          onChunk,
+          onTotalSize,
+        });
         if (
           fetched.tag === "Err" &&
           total === 0 &&
@@ -669,22 +766,16 @@ export class DownloadWorker {
           return err(`ranged ${ranged.error.kind}${status}: ${ranged.error.message ?? "download failed"}`);
         }
       } else {
-        const fetched = await fetchBytes(
-          this.deps.fetchImpl,
-          url.href,
-          { headers: scopedHeaders },
-          {
-            signal,
-            redirect: "error",
-            onChunk: async (chunk) => {
-              await onChunk(chunk);
-              onProgress?.(total, totalSize);
-            },
-            onTotalSize: (reportedTotal) => {
-              totalSize = reportedTotal;
-            },
+        const fetched = await this.fetchDirect(url, captureOrigin, scopedHeaders, () => total === 0, {
+          signal,
+          onChunk: async (chunk) => {
+            await onChunk(chunk);
+            onProgress?.(total, totalSize);
           },
-        );
+          onTotalSize: (reportedTotal) => {
+            totalSize = reportedTotal;
+          },
+        });
         if (fetched.tag === "Err") {
           await staged.abort();
           const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
@@ -753,15 +844,23 @@ export class DownloadWorker {
     filename: string,
     extension: string,
     planId: string,
+    signal: AbortSignal | undefined,
   ): Promise<Result<StagedTransfer, string>> {
     return this.enqueueFfmpeg(async () => {
       this.activeFfmpegPlanId = planId;
       try {
-        return await this.runStagedJob(job, root, filename, extension);
+        return await this.runStagedJob({ ...job, signal }, root, filename, extension);
+      } catch (error) {
+        // Whatever stopped the job, its half-written output is of no use to anyone.
+        await removeAbandonedFile(root, filename).catch(() => undefined);
+        // Report a failed job as a result: callers decide between a retry and an error by looking
+        // at it, and a rejection skipped the merge's re-encoding fallback entirely.
+        if (error instanceof FfmpegAbortedError) return err("user_abort");
+        return err(error instanceof Error ? error.message : String(error));
       } finally {
         if (this.activeFfmpegPlanId === planId) this.activeFfmpegPlanId = undefined;
       }
-    });
+    }, signal);
   }
 
   /** Body of a staged ffmpeg run; caller owns the active-plan marker. */
@@ -800,14 +899,38 @@ export class DownloadWorker {
   }
 
   /** Run an ffmpeg job, turning the byte-input budget into a normal download error. */
-  private runFfmpeg(job: FfmpegJob): Promise<Result<Uint8Array, string>> {
-    return this.enqueueFfmpeg(() => this.runFfmpegDirect(job));
+  private runFfmpeg(
+    job: FfmpegJob,
+    signal: AbortSignal | undefined,
+  ): Promise<Result<Uint8Array, string>> {
+    return this.enqueueFfmpeg(() => this.runFfmpegDirect({ ...job, signal }), signal);
   }
 
-  private enqueueFfmpeg<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.ffmpegTail.then(task);
+  /** Run jobs one at a time. A cancelled download does not wait for the jobs ahead of it. */
+  private enqueueFfmpeg<T>(
+    task: () => Promise<Result<T, string>>,
+    signal: AbortSignal | undefined,
+  ): Promise<Result<T, string>> {
+    const result = this.ffmpegTail.then(() => (signal?.aborted ? err("user_abort") : task()));
     this.ffmpegTail = result.then(() => undefined, () => undefined);
-    return result;
+    if (signal === undefined) return result;
+    return new Promise((resolve, reject) => {
+      const onAbort = (): void => resolve(err("user_abort"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      result
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    });
+  }
+
+  /** Playing time of a staged file, for plans that do not know it. */
+  private async measureDuration(file: File, signal: AbortSignal | undefined): Promise<number | undefined> {
+    const measured = await this.enqueueFfmpeg(
+      async () => ok(await this.deps.ffmpeg?.durationOf?.(file)),
+      signal,
+    );
+    return measured.tag === "Ok" ? measured.value : undefined;
   }
 
   private async runFfmpegDirect(job: FfmpegJob): Promise<Result<Uint8Array, string>> {
@@ -819,12 +942,86 @@ export class DownloadWorker {
       if (error instanceof FfmpegInputTooLargeError || error instanceof FfmpegOutputTooLargeError) {
         return err(error.message);
       }
+      if (error instanceof FfmpegAbortedError) return err("user_abort");
       throw error;
     }
   }
 
   /** Execute one plan into a staged file and a blob URL. */
   async runPlan(plan: DownloadPlan, signal?: AbortSignal): Promise<Result<TransferOutcome, string>> {
+    const gaps: IncompleteReason[] = [];
+    let playlist: string | undefined;
+    if (isHlsStrategy(plan.strategy) && plan.url_audio === undefined) {
+      const resolved = await this.resolveHlsPlan(plan, signal);
+      if (resolved.tag === "Err") return resolved;
+      ({ plan, playlist } = resolved.value);
+    }
+    const result = await this.transferPlan(plan, signal, { gaps, playlist });
+    const incomplete = mergeGaps(gaps);
+    return result.tag === "Ok" && incomplete !== undefined
+      ? ok({ ...result.value, incomplete })
+      : result;
+  }
+
+  /**
+   * Resolve an HLS URL that planning could not.
+   *
+   * A host can refuse the early manifest request and still answer the download (hotlink
+   * protection, page-only CDNs), and the alternative "HLS" source of a direct item is never
+   * resolved at all. Such a plan points at the master playlist, so its rendition - and the audio
+   * track that belongs to it - is chosen here. Taking just the first video playlist saved a silent
+   * file and ignored the quality the user picked.
+   */
+  private async resolveHlsPlan(
+    plan: DownloadPlan,
+    signal: AbortSignal | undefined,
+  ): Promise<Result<{ plan: DownloadPlan; playlist?: string }, string>> {
+    const captureOrigin =
+      plan.headers_origin !== undefined && plan.headers_origin !== ""
+        ? plan.headers_origin
+        : plan.url.origin;
+    const text = await this.fetchPlaylistText(
+      plan.download_id,
+      plan.url,
+      captureOrigin,
+      headersForPlan(plan.headers),
+      signal,
+    );
+    if (text.tag === "Err") return text;
+    const parsed = parsePlaylist(text.value, plan.url);
+    if (parsed.kind !== "master") return ok({ plan, playlist: text.value });
+    const variant =
+      parsed.variants[
+        closestHeightIndex(
+          parsed.variants.map((candidate) => candidate.resolution?.height),
+          plan.preferred_height,
+        )
+      ];
+    if (variant === undefined) return err("empty master playlist");
+    const audio = selectAudioRendition(
+      parsed.audioRenditions.filter((candidate) => candidate.group === variant.audioGroup),
+      plan.audio_preference ?? { strategy: "original", languages: [] },
+    )?.uri;
+    // The captured headers belong to the master's origin, whatever host its renditions live on.
+    const resolved: DownloadPlan = { ...plan, headers_origin: captureOrigin, url: variant.uri };
+    if (plan.strategy === TransferStrategy.HlsAudioOnly) {
+      return ok({ plan: { ...resolved, url: audio ?? variant.uri } });
+    }
+    return ok({
+      plan:
+        audio === undefined
+          ? resolved
+          : { ...resolved, url_audio: audio, strategy: TransferStrategy.HlsAudioVideoTwoSources },
+    });
+  }
+
+  private async transferPlan(
+    plan: DownloadPlan,
+    signal: AbortSignal | undefined,
+    hls: HlsContext,
+  ): Promise<Result<TransferOutcome, string>> {
+    const impossible = impossibleFormat(plan);
+    if (impossible !== undefined) return err(impossible);
     const root = await this.deps.openRoot();
     if (!root) return err("staging unavailable");
     const headers = headersForPlan(plan.headers);
@@ -919,6 +1116,7 @@ export class DownloadWorker {
               `${plan.download_id}.mp3`,
               "mp3",
               plan.download_id,
+              signal,
             );
             if (extracted.tag === "Err") return extracted;
             console.info("[media-downloader] ffmpeg extracted mp3", extracted.value.totalBytes, "bytes");
@@ -988,6 +1186,7 @@ export class DownloadWorker {
                 `${plan.download_id}.${container}`,
                 container,
                 plan.download_id,
+                signal,
               );
             };
             this.emitProgress(plan.download_id, { status: "finalizing" });
@@ -1006,8 +1205,10 @@ export class DownloadWorker {
                 mergedStaged = copied.value;
               } else {
                 // Copy can fail for mixed codec families; one transcode retry is cheaper than failing.
+                if (copied.error === "user_abort") return copied;
                 if (container === "mkv") return err(`ffmpeg merge failed: ${copied.error}`);
-                if ((duration ?? 0) > MAX_TRANSCODE_SECONDS) {
+                duration ??= await this.measureDuration(videoStaged.value.file, signal);
+                if (duration === undefined || duration > MAX_TRANSCODE_SECONDS) {
                   return err(`ffmpeg merge failed and transcoding is limited to 3-minute clips: ${copied.error}`);
                 }
                 const transcoded = await runMerge(true);
@@ -1037,10 +1238,10 @@ export class DownloadWorker {
       } else if (ffmpeg === undefined) {
         // No FFmpeg: assemble both playlists and merge the assembled tracks straight into a staged
         // file, so only the two tracks are resident instead of the merged output as well.
-        const videoAssembled = await this.assembleHls(plan, headers, signal);
+        const videoAssembled = await this.assembleHls(plan, headers, signal, hls);
         if (videoAssembled.tag === "Err") return videoAssembled;
         const audioPlan = { ...plan, url: plan.url_audio };
-        const audioAssembled = await this.assembleHls(audioPlan, headers, signal);
+        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, hls);
         if (audioAssembled.tag === "Err") return audioAssembled;
         const muxed = await this.muxStagedTracks(
           root,
@@ -1061,10 +1262,13 @@ export class DownloadWorker {
         // HLS with a separate audio rendition: stream both playlists into OPFS, then merge the
         // staged files instead of buffering the complete video and audio first.
         const streamBase = { root, downloadId: plan.download_id };
-        const videoAssembled = await this.assembleHls(plan, headers, signal, { ...streamBase, suffix: "-video" });
+        const videoAssembled = await this.assembleHls(plan, headers, signal, hls, {
+          ...streamBase,
+          suffix: "-video",
+        });
         if (videoAssembled.tag === "Err") return videoAssembled;
         const audioPlan = { ...plan, url: plan.url_audio };
-        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, {
+        const audioAssembled = await this.assembleHls(audioPlan, headers, signal, hls, {
           ...streamBase,
           suffix: "-audio",
         });
@@ -1109,6 +1313,7 @@ export class DownloadWorker {
             `${plan.download_id}.${container}`,
             container,
             plan.download_id,
+            signal,
           );
           if (merged.tag === "Err") return merged;
           console.info("[media-downloader] ffmpeg merged HLS tracks", merged.value.totalBytes, "bytes", container);
@@ -1136,7 +1341,10 @@ export class DownloadWorker {
     } else if (isHlsStrategy(plan.strategy)) {
       // Always stage the assembled playlist: plain saves hand the file on untouched, and the
       // conversion/remux paths read a WORKERFS-mounted File instead of buffering the media.
-      const assembled = await this.assembleHls(plan, headers, signal, { root, downloadId: plan.download_id });
+      const assembled = await this.assembleHls(plan, headers, signal, hls, {
+        root,
+        downloadId: plan.download_id,
+      });
       if (assembled.tag === "Err") return assembled;
       duration = assembled.value.duration ?? duration;
       extension = assembled.value.extension;
@@ -1181,7 +1389,7 @@ export class DownloadWorker {
           const remuxed = await this.runFfmpegStaged(
             {
               inputs: [finished !== undefined ? { name: inputName, file: finished.file } : { name: inputName, bytes }],
-              args: ["-hide_banner", "-y", "-i", inputName, "-map", "0", "-c", "copy", "-movflags", "+faststart", "output.mp4"],
+              args: remuxTsArgs(inputName, "output.mp4"),
               outputName: "output.mp4",
               expectedOutputBytes: finished !== undefined ? assembled.value.totalBytes : bytes.byteLength,
             },
@@ -1189,6 +1397,7 @@ export class DownloadWorker {
             `${plan.download_id}.mp4`,
             "mp4",
             plan.download_id,
+            signal,
           );
           if (remuxed.tag === "Err") throw new Error(remuxed.error);
           if (remuxed.value.totalBytes < MIN_OUTPUT_BYTES) throw new Error("FFmpeg produced an empty MP4");
@@ -1216,8 +1425,15 @@ export class DownloadWorker {
     } else {
       const targetFormat = plan.output_format ?? plan.muxer ?? plan.extension;
       desiredFormat = targetFormat;
-      if (targetFormat === extension) {
-        return this.streamDirect(root, plan, headers, extension, signal);
+      // Without a requested format this strategy has nothing to convert: the plan's extension is
+      // the server's own description of the file. Comparing it with the demuxer name sent plain
+      // .mov and .3gp files through FFmpeg (or into an error) just because the two differ.
+      const saveAsIs =
+        plan.output_format === undefined && plan.strategy === TransferStrategy.HttpAudioVideoOneSource;
+      // With a requested format the comparison has to wait for the sniffed container below: the
+      // server may have called an AAC file "mp3", and the user would get that instead of an MP3.
+      if (saveAsIs || (plan.output_format === undefined && targetFormat === extension)) {
+        return this.streamDirect(root, plan, headers, saveAsIs ? plan.extension : extension, signal);
       }
       // Conversion requested: stage the source, then hand FFmpeg the mounted File so the whole
       // download never has to sit in memory as a byte array.
@@ -1271,16 +1487,16 @@ export class DownloadWorker {
               `${plan.download_id}.${requestedFormat}`,
               requestedFormat,
               plan.download_id,
+              signal,
             );
             if (converted.tag === "Err") return converted;
             console.info("[media-downloader] ffmpeg converted output", converted.value.totalBytes, "bytes", requestedFormat);
             return ok(this.stagedOutcome(plan, converted.value, requestedFormat));
           }
-          const converted = await this.runFfmpeg({
-            inputs,
-            args: mp3Args(inputName, outputName),
-            outputName,
-          });
+          const converted = await this.runFfmpeg(
+            { inputs, args: mp3Args(inputName, outputName), outputName },
+            signal,
+          );
           if (converted.tag === "Err") return converted;
           bytes = converted.value;
         } else {
@@ -1289,36 +1505,49 @@ export class DownloadWorker {
             return err("WebM output needs a WEBM source; choose a WEBM quality or keep Auto");
           }
           const targetContainer = requestedFormat as "mp4" | "mkv" | "webm";
-          const transcode =
-            requestedFormat === "webm"
-              ? false
-              : requestedFormat === "mp4"
-                ? extension !== "mp4"
-                : false;
-          if (transcode && (duration ?? 0) > MAX_TRANSCODE_SECONDS) {
-            return err(`converting ${extension} to ${requestedFormat} is limited to 3-minute clips in the browser`);
+          // Re-encoding makes the most compatible MP4 but runs far slower than real time here, so
+          // it is reserved for clips known to be short. Direct files carry no duration in the
+          // plan; ask FFmpeg instead of assuming zero, which let hours of video into the encoder.
+          const intoMp4 = requestedFormat === "mp4" && extension !== "mp4";
+          if (intoMp4 && conversionInput !== undefined) {
+            duration ??= await this.measureDuration(conversionInput.file, signal);
           }
+          const isShort = duration !== undefined && duration <= MAX_TRANSCODE_SECONDS;
+          const friendly = MP4_FRIENDLY_SOURCES.has(extension);
+          /** Whether to re-encode, in the order to try. */
+          const attempts = !intoMp4 ? [false] : friendly ? (isShort ? [false, true] : [false]) : [isShort];
+          const transcode = attempts[0] ?? false;
           if (conversionInput !== undefined) {
-            const converted = await this.runFfmpegStaged(
-              {
-                inputs,
-                args: convertArgs(inputName, outputName, targetContainer, transcode),
-                outputName,
-              },
-              root,
-              `${plan.download_id}.${requestedFormat}`,
-              requestedFormat,
-              plan.download_id,
-            );
+            let converted: Result<StagedTransfer, string> = err("nothing was converted");
+            for (const reencode of attempts) {
+              converted = await this.runFfmpegStaged(
+                {
+                  inputs,
+                  args: convertArgs(inputName, outputName, targetContainer, reencode),
+                  outputName,
+                },
+                root,
+                `${plan.download_id}.${requestedFormat}`,
+                requestedFormat,
+                plan.download_id,
+                signal,
+              );
+              if (converted.tag === "Ok" || converted.error === "user_abort") break;
+            }
+            if (converted.tag === "Err" && intoMp4 && !isShort && converted.error !== "user_abort") {
+              return err(
+                `This ${extension.toUpperCase()} file cannot be repackaged as MP4, and re-encoding is limited ` +
+                  "to 3-minute clips in the browser. Choose MKV or Auto to keep the original streams.",
+              );
+            }
             if (converted.tag === "Err") return converted;
             console.info("[media-downloader] ffmpeg converted output", converted.value.totalBytes, "bytes", requestedFormat);
             return ok(this.stagedOutcome(plan, converted.value, requestedFormat));
           }
-          const converted = await this.runFfmpeg({
-            inputs,
-            args: convertArgs(inputName, outputName, targetContainer, transcode),
-            outputName,
-          });
+          const converted = await this.runFfmpeg(
+            { inputs, args: convertArgs(inputName, outputName, targetContainer, transcode), outputName },
+            signal,
+          );
           if (converted.tag === "Err") return converted;
           bytes = converted.value;
         }
@@ -1369,7 +1598,8 @@ export class DownloadWorker {
   private async assembleHls(
     plan: DownloadPlan,
     headers: Headers,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    hls: HlsContext,
     stream?: { root: OpfsRoot; downloadId: string; suffix?: string },
   ): Promise<Result<{
     bytes: Uint8Array;
@@ -1385,7 +1615,13 @@ export class DownloadWorker {
       plan.headers_origin !== undefined && plan.headers_origin !== ""
         ? plan.headers_origin
         : plan.url.origin;
-    const playlistResult = await this.fetchPlaylistText(plan.download_id, plan.url, captureOrigin, headers, signal);
+    const known = hls.playlist;
+    // The playlist text read while resolving the plan belongs to the first assembly only.
+    hls.playlist = undefined;
+    const playlistResult =
+      known !== undefined
+        ? ok(known)
+        : await this.fetchPlaylistText(plan.download_id, plan.url, captureOrigin, headers, signal);
     if (playlistResult.tag === "Err") {
       // fetchPlaylistText now returns "user_abort" for aborted requests
       return err(playlistResult.error);
@@ -1399,21 +1635,13 @@ export class DownloadWorker {
     }
     if (parsed.kind === "invalid") return err(parsed.reason);
 
-    // Master playlists are normally resolved before planning; resolve defensively anyway.
-    if (parsed.kind === "master") {
-      const variant = parsed.variants[0];
-      if (!variant) return err("empty master playlist");
-      const media = await this.fetchPlaylistText(plan.download_id, variant.uri, captureOrigin, headers, signal);
-      if (media.tag === "Err") return media;
-      parsed = parsePlaylist(media.value, variant.uri);
-      if (parsed.kind === "invalid") return err(parsed.reason);
-    }
+    // Masters were resolved before the transfer started, so anything else here is not a stream.
     if (parsed.kind !== "media") return err("playlist is not downloadable");
 
     // JSON manifests mark DRM structurally (no EXT-X-KEY), so the key scan below cannot catch
     // them; refuse before any transfer, exactly like the key-based boundary.
     if (parsed.hasDrm) {
-      return err("Encrypted media is not supported by this rebuild (no decrypter implemented)");
+      return err("Encrypted media is not supported");
     }
 
     const segments = parsed.segments;
@@ -1431,7 +1659,7 @@ export class DownloadWorker {
     if (methods.length > 0) {
       return err(
         methods.includes("AES-128")
-          ? "AES-128 encrypted HLS is not supported by this rebuild (no decrypter implemented)"
+          ? "AES-128 encrypted HLS is not supported"
           : `Encrypted HLS is not supported (methods: ${methods.join(", ")})`,
       );
     }
@@ -1571,8 +1799,20 @@ export class DownloadWorker {
     // request context); after a 429 the host also uses 403 for some of the rejected requests, so
     // those must be retried instead of skipped.
     let nextRequestAt = 0;
+    /** End of the current rate-limit pause; unlike `nextRequestAt` it ignores normal spacing. */
+    let cooldownUntil = 0;
     let requestSpacingMs = 0;
+    /** Pauses in a row without a single segment arriving; any progress starts the count again. */
     let rateLimitHits = 0;
+    let wasRateLimited = false;
+    /**
+     * Most requests this host seems to tolerate at once. A limit that comes back while concurrency
+     * is being raised is a standing one (some hosts allow a single connection), so the download
+     * settles just below it. Every so often it tries one more, in case the limit was temporary.
+     */
+    let concurrencyCeiling = concurrency;
+    let successesAtCeiling = 0;
+    const CEILING_PROBE_STREAK = 30;
     let consecutiveSegmentSuccesses = 0;
     let activeSegmentRequests = 0;
     let maxActiveSegmentRequests = concurrency;
@@ -1590,7 +1830,7 @@ export class DownloadWorker {
     }): boolean =>
       error.kind === "http" &&
       (error.status === 429 ||
-        (error.status === 403 && (rateLimitHits > 0 || error.retryAfterMs !== undefined)));
+        (error.status === 403 && (recoveringFromRateLimit || error.retryAfterMs !== undefined)));
     const wakeSegmentWaiters = (): void => {
       for (const wake of segmentWaiters.splice(0)) wake();
     };
@@ -1627,29 +1867,37 @@ export class DownloadWorker {
       }
     };
     const noteRateLimit = (retryAfterMs?: number): boolean => {
+      const activeBefore = maxActiveSegmentRequests;
       maxActiveSegmentRequests = 1;
       recoveringFromRateLimit = true;
       const now = Date.now();
+      const askedPauseMs = Math.min(MAX_RETRY_AFTER_MS, retryAfterMs ?? 0);
       // Requests already in flight when the pause began report their rejection during the pause.
-      // They do not consume another retry or extend the cooldown; the scheduled retry handles them.
-      if (now < nextRequestAt) return true;
+      // They do not consume another retry; the scheduled retry handles them. Comparing with
+      // `nextRequestAt` instead also matched every retry answered within the request spacing, so
+      // the limit was never reached and the server was asked once per second for half an hour.
+      if (now < cooldownUntil) {
+        cooldownUntil = Math.max(cooldownUntil, now + askedPauseMs);
+        nextRequestAt = Math.max(nextRequestAt, cooldownUntil);
+        return true;
+      }
       if (rateLimitHits >= MAX_RATE_LIMIT_HITS) return false;
+      if (wasRateLimited && activeBefore > 1) concurrencyCeiling = activeBefore - 1;
+      wasRateLimited = true;
+      successesAtCeiling = 0;
       rateLimitHits += 1;
       requestSpacingMs =
         requestSpacingMs === 0
           ? rateLimitBaseDelayMs
           : Math.min(2000, requestSpacingMs * 2);
-      const cooldown = Math.min(
-        MAX_RETRY_AFTER_MS,
-        Math.max(
-          retryAfterMs ?? 0,
-          Math.min(
-            MAX_RATE_LIMIT_PAUSE_MS,
-            rateLimitBaseDelayMs * 2 ** (rateLimitHits - 1),
-          ),
-        ),
+      const cooldown = Math.max(
+        askedPauseMs,
+        Math.min(MAX_RATE_LIMIT_PAUSE_MS, rateLimitBaseDelayMs * 2 ** (rateLimitHits - 1)),
       );
-      nextRequestAt = Math.max(nextRequestAt, now + cooldown);
+      cooldownUntil = now + cooldown;
+      nextRequestAt = Math.max(nextRequestAt, cooldownUntil);
+      // A pause is deliberate waiting, not a stalled transfer: keep the service's watchdog calm.
+      this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: fetchedBytes });
       console.warn(
         "[media-downloader] server rate limit reached; pausing segment downloads for",
         cooldown,
@@ -1670,16 +1918,43 @@ export class DownloadWorker {
         const descriptor = annotatedDescriptors[index];
         if (!descriptor) return;
         if (descriptor.aes128) {
-          throw new Error("Encrypted HLS is not supported by this rebuild");
+          throw new Error("Encrypted HLS is not supported");
         }
         // wrap segment fetch in withSegmentRetry (5 attempts, 0/500/1000/1500ms backoff)
-        const fetchSegment = () =>
-          fetchBytes(
+        const fetchSegment = async (): ReturnType<typeof fetchBytes> => {
+          const wanted = descriptor.range === undefined ? undefined : parseByteRange(descriptor.range);
+          const wantedBytes = wanted === undefined ? undefined : wanted.end - wanted.start + 1;
+          const result = await fetchBytes(
             this.deps.fetchImpl,
             descriptor.url,
             { headers: descriptor.requestHeaders, ...(descriptor.range ? { range: descriptor.range } : {}) },
-            { signal, maxBytes: this.limits.maxSegmentBytes, redirect: "error" },
+            {
+              signal,
+              // A server that ignores Range answers with the whole file. A small one can be cut to
+              // size; reading a large one again for every segment would multiply the traffic.
+              maxBytes:
+                wantedBytes === undefined
+                  ? this.limits.maxSegmentBytes
+                  : Math.min(this.limits.maxSegmentBytes, Math.max(wantedBytes, MAX_UNRANGED_FILE_BYTES)),
+              redirect: "error",
+            },
           );
+          if (descriptor.range === undefined) return result;
+          if (result.tag === "Err") {
+            return result.error.kind === "too_large" && (wantedBytes ?? 0) <= this.limits.maxSegmentBytes
+              ? err(otherError("the server ignored the segment's byte range"))
+              : result;
+          }
+          const part = bytesForRange(descriptor.range, {
+            status: result.value.status,
+            body: result.value.bytes,
+            contentRange: result.value.headers?.get("content-range") ?? null,
+          });
+          return part.tag === "Ok"
+            ? ok({ ...result.value, bytes: part.value })
+            : err(otherError(`segment range rejected: ${part.error}`));
+        };
+        let forbiddenReplies = 0;
         const fetchSegmentPaced = async (): Promise<Awaited<ReturnType<typeof fetchSegment>>> => {
           for (;;) {
             if (!(await acquireSegmentSlot())) return err(abortedError());
@@ -1687,6 +1962,12 @@ export class DownloadWorker {
               await waitForRequestSlot();
               const result = await fetchSegment();
               if (result.tag === "Ok") {
+                rateLimitHits = 0;
+                if (concurrencyCeiling < concurrency && (successesAtCeiling += 1) >= CEILING_PROBE_STREAK) {
+                  successesAtCeiling = 0;
+                  concurrencyCeiling += 1;
+                  recoveringFromRateLimit = true;
+                }
                 // One success can race with a still-rejected sibling, so wait for a short streak.
                 // Then raise concurrency one step at a time and close the gap; a fresh 429 drops
                 // straight back to one request and pauses again.
@@ -1696,7 +1977,7 @@ export class DownloadWorker {
                     consecutiveSegmentSuccesses = 0;
                     const wasThrottledToOne = maxActiveSegmentRequests === 1;
                     maxActiveSegmentRequests = Math.min(
-                      concurrency,
+                      concurrencyCeiling,
                       maxActiveSegmentRequests + 1,
                     );
                     requestSpacingMs =
@@ -1708,9 +1989,7 @@ export class DownloadWorker {
                         "[media-downloader] server rate limit cleared; restoring segment concurrency",
                       );
                     }
-                    if (maxActiveSegmentRequests >= concurrency) {
-                      requestSpacingMs = 0;
-                      rateLimitHits = 0;
+                    if (maxActiveSegmentRequests >= concurrencyCeiling && requestSpacingMs === 0) {
                       recoveringFromRateLimit = false;
                       console.info("[media-downloader] segment download speed restored");
                     }
@@ -1718,11 +1997,12 @@ export class DownloadWorker {
                 }
                 return result;
               }
-              if (
-                result.tag === "Err" &&
-                isRateLimitFailure(result.error) &&
-                noteRateLimit(result.error.retryAfterMs)
-              ) {
+              // A host that limits rates also answers some requests with 403, but a segment that
+              // never gets anything else is simply forbidden and must not hold up the others.
+              if (result.error.status === 403 && (forbiddenReplies += 1) > MAX_RATE_LIMIT_HITS) {
+                return err({ ...result.error, kind: "other", message: "HTTP 403" });
+              }
+              if (isRateLimitFailure(result.error) && noteRateLimit(result.error.retryAfterMs)) {
                 consecutiveSegmentSuccesses = 0;
                 continue;
               }
@@ -1763,7 +2043,12 @@ export class DownloadWorker {
               first.error.status === 403 ||
               first.error.status === 416)
           ) {
-            const viaPage = await this.requestPageBytes(plan.download_id, descriptor.url, signal);
+            const viaPage = await this.requestPageBytes(
+              plan.download_id,
+              descriptor.url,
+              descriptor.range,
+              signal,
+            );
             if (viaPage !== undefined) {
               pageSegmentFallbacks += 1;
               if (pageSegmentFallbacks === 1) {
@@ -1805,7 +2090,8 @@ export class DownloadWorker {
           const failure = classifySegmentFailure({
             failedSegments: failed,
             totalSegments: annotatedDescriptors.length,
-            isFirst: index === 0,
+            // Nothing after an initialization section can be played without it.
+            isFirst: index === 0 || descriptor.isInit === true,
           });
           if (failure.tag === "Err") {
             // Report the recovered message verbatim: the service maps it back to the original
@@ -1884,6 +2170,21 @@ export class DownloadWorker {
     if (completeness.tag === "Err") {
       if (staged !== undefined) await staged.abort().catch(() => undefined);
       return err(endingReasonToMessage(completeness.error));
+    }
+    // Accepted, but not whole: the caller has to tell the user what the file is missing.
+    if (failed > 0) {
+      hls.gaps.push({
+        kind: "missing_segments",
+        missing: failed,
+        total: annotatedDescriptors.length,
+        ...(totalDurationS > 0 ? { seconds: totalDurationS - fetchedDurationS } : {}),
+      });
+    }
+    if (parsed.isLive) {
+      hls.gaps.push({
+        kind: "live_window",
+        ...(totalDurationS > 0 ? { seconds: totalDurationS } : {}),
+      });
     }
 
     const available = chunks.filter((chunk): chunk is Uint8Array => chunk instanceof Uint8Array);
@@ -1978,6 +2279,7 @@ export class DownloadWorker {
   private requestPageBytes(
     downloadId: string,
     href: string,
+    range: string | undefined,
     signal?: AbortSignal,
   ): Promise<string | undefined> {
     if (signal?.aborted) return Promise.resolve(undefined);
@@ -1995,7 +2297,12 @@ export class DownloadWorker {
       this.pendingByteRequests.set(requestId, { resolve: finish });
       this.post(
         RELAY_MESSAGES.WorkerFetchBytesRequest,
-        { request_id: requestId, download_id: downloadId, url: href },
+        {
+          request_id: requestId,
+          download_id: downloadId,
+          url: href,
+          ...(range === undefined ? {} : { range }),
+        },
         Channel.FromWorkerToService,
       );
     });

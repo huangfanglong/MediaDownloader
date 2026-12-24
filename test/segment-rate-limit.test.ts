@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DownloadWorker } from "../src/extension/download-worker.js";
 import { WorkerClient } from "../src/extension/worker-client.js";
 import type { DownloadPlan } from "../src/core/types.js";
 import type { FetchLike, FetchResponseLike } from "../src/transfer/fetch.js";
 import { FakeChannelHub, flush } from "./helpers/service-harness.js";
 import { createFakeOpfs } from "./helpers/transfer-fakes.js";
+import { makeWorker, planFor, reply } from "./helpers/worker-harness.js";
+import { Channel } from "../src/protocol/channels.js";
+import { RELAY_MESSAGES } from "../src/protocol/rebuild-messages.js";
 
 function bytesResponse(bytes: Uint8Array): FetchResponseLike {
   let sent = false;
@@ -238,5 +241,79 @@ describe("HLS segment rate limits", () => {
     await flush();
     expect(outcome.tag).toBe("Ok");
     expect(maxActiveAfterLimit).toBe(4);
+  });
+});
+
+describe("rate limits that do not go away", () => {
+  const playlist = (count: number): string =>
+    ["#EXTM3U", ...Array.from({ length: count }, (_, index) => `#EXTINF:2,\ns${index}.ts`), "#EXT-X-ENDLIST"].join("\n");
+  /** Serve a playlist and count its segment requests; `answer` returns a status or undefined for 200. */
+  const host = (count: number, answer: (url: string) => number | undefined | Promise<number | undefined>) => {
+    const state = { requests: 0 };
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith(".m3u8")) return reply(200, playlist(count));
+      state.requests += 1;
+      const status = await answer(url);
+      return status === undefined ? reply(200, new Uint8Array(1200)) : reply(status);
+    };
+    return { state, fetchImpl };
+  };
+  const plan = planFor("https://cdn.test/v.m3u8", { extension: "m2ts" });
+
+  beforeEach(() => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:limited");
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  it("stop the download with a clear message instead of asking for half an hour", async () => {
+    const { state, fetchImpl } = host(100, (url) => (/s[0-9]\.ts/u.test(url) ? undefined : 429));
+    const { worker } = makeWorker(fetchImpl, { rateLimitBaseDelayMs: 1 });
+    expect(await worker.runPlan(plan)).toEqual({
+      tag: "Err",
+      error: "Server rate limit reached (HTTP 429); try again later",
+    });
+    expect(state.requests).toBeLessThan(40);
+  });
+
+  it("still allow a download from a host that serves one request at a time", async () => {
+    let active = 0;
+    const { fetchImpl } = host(60, async () => {
+      if (active > 0) return 429;
+      active += 1;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      active -= 1;
+      return undefined;
+    });
+    const { worker } = makeWorker(fetchImpl, { rateLimitBaseDelayMs: 1 });
+    const outcome = await worker.runPlan(plan);
+    expect(outcome.tag).toBe("Ok");
+    expect(outcome.tag === "Ok" && outcome.value.incomplete).toBeUndefined();
+  });
+
+  it("do not turn one forbidden segment into an endless retry", async () => {
+    let limited = false;
+    const { state, fetchImpl } = host(60, (url) => {
+      if (url.endsWith("/s7.ts")) return 403;
+      if (limited) return undefined;
+      limited = true;
+      return 429;
+    });
+    const { worker, hub } = makeWorker(fetchImpl, { rateLimitBaseDelayMs: 1 });
+    worker.start();
+    // The page is asked for the segment as well, and is refused, too.
+    const service = hub.endpoint("service");
+    service.addEventListener("message", ({ data }) => {
+      const { msg } = data as { msg: { name: string; data: { request_id: string } } };
+      if (msg.name !== RELAY_MESSAGES.WorkerFetchBytesRequest) return;
+      service.postMessage({
+        channel: Channel.FromServiceToWorker,
+        msg: { name: RELAY_MESSAGES.WorkerFetchBytesResult, data: { request_id: msg.data.request_id, ok: false } },
+      });
+    });
+    expect(await worker.runPlan(plan)).toMatchObject({
+      tag: "Ok",
+      value: { incomplete: { kind: "missing_segments", missing: 1, total: 60 } },
+    });
+    expect(state.requests).toBeLessThan(90);
   });
 });

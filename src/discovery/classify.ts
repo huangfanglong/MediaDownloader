@@ -223,6 +223,33 @@ export function mimeToDemuxer(
   return undefined;
 }
 
+/** File extensions of the audio types browsers can play, for responses whose URL has none. */
+const AUDIO_TYPE_EXTENSIONS: Readonly<Record<string, string>> = {
+  "audio/aac": "aac",
+  "audio/flac": "flac",
+  "audio/mp4": "m4a",
+  "audio/ogg": "ogg",
+  "audio/opus": "opus",
+  "audio/webm": "webm",
+  "audio/x-flac": "flac",
+  "audio/x-m4a": "m4a",
+};
+
+/**
+ * Real extension of a directly served audio file; undefined for anything else.
+ *
+ * The recovered MIME table answers what the original would *produce* from a type, so it calls
+ * every AAC file "mp3" and every Ogg file "oga". A direct file is saved untouched and has to be
+ * offered (and converted) as what it is.
+ */
+export function directAudioExtension(contentType: string | undefined, url: URL): string | undefined {
+  const mime = contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!mime.startsWith("audio/")) return undefined;
+  const named = extensionFromUrl(url);
+  if (named !== undefined && named !== "mp4" && isKnownMediaFileExtension(named)) return named;
+  return AUDIO_TYPE_EXTENSIONS[mime];
+}
+
 /** One row of a codec → demuxer table (original `gv` video rows / `hv` audio rows). */
 export interface CodecDemuxerRow {
   /** Original field name is `mime_reg` (pretty 7291); kept close to the source. */
@@ -301,10 +328,13 @@ export const HLS_FRAGMENT_PATH_PATTERN = /(?:_part\d+|_init_[A-Za-z0-9_-]+)\.(?:
 export const SEGMENT_PATH_PATTERN = /\.ts$|\.m4s$|\.m2ts$|(?:_part\d+|_init_[A-Za-z0-9_-]+)\.(?:mp4|m4s|ts)$/i;
 
 /**
- * JSON media manifests (DASH-in-JSON class) are speculative candidates: a `.json` XHR with a json
- * content type. The body decides whether the candidate survives (see the manifest layer).
+ * JSON media manifests (DASH-in-JSON class) are speculative candidates: only the body can tell, and
+ * reading it takes a second request with the user's cookies. That is acceptable for a file named
+ * like a manifest (`master.json`, `playlist.json`, ...), not for every `.json` a page loads: carts,
+ * polls and configuration files were all requested again, and each failure left a fake HLS row.
  */
-export const JSON_MANIFEST_URL_PATTERN = /\.json$/i;
+export const JSON_MANIFEST_URL_PATTERN =
+  /\/(?:master|manifest|playlist|streams?|segments|hls|dash)(?:[._-][^/]*)?\.json$/i;
 
 /** Content-type test for JSON payloads (base mime without parameters). */
 export function isJsonContentType(contentType: string | undefined): boolean {

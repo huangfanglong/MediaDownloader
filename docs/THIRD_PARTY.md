@@ -12,5 +12,6 @@ source is the `@ffmpeg/core@0.12.10` npm package and the upstream FFmpeg sources
 
 Measured browser limits of the single-thread build: 2 GiB wasm heap; ~1.66 GB peak browser working
 set for a 271 MB output; 1080p videos merge comfortably, long 1440p/4K outputs can exceed the heap
-and are rejected before merging. WebM is a stream copy (VP8/VP9/AV1 + Vorbis/Opus), so MP4/AVC
-sources can only be converted to WebM for clips up to 3 minutes.
+and are rejected before merging. WebM is only ever a stream copy (VP8/VP9/AV1 + Vorbis/Opus): other
+sources are refused. MP4 is repackaged without re-encoding where the codecs allow it; re-encoding to
+MP4 is limited to clips of up to 3 minutes.

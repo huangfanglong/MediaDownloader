@@ -36,12 +36,17 @@ import {
   previewStartSeconds,
   type PanelSnapshot,
 } from "../panel-snapshot.js";
+import { mountSettingsView } from "./settings-view.js";
 
 interface ChromeRuntimeLike {
   sendMessage(message: unknown): Promise<unknown>;
   onMessage: {
     addListener(listener: (message: unknown) => void): void;
   };
+}
+
+interface ChromeExtensionLike {
+  getViews?(filter: { type: "popup" }): Window[];
 }
 
 interface ChromeScriptingLike {
@@ -54,7 +59,11 @@ interface ChromeScriptingLike {
 }
 
 const chromeApi = (globalThis as {
-  chrome?: { runtime?: ChromeRuntimeLike; scripting?: ChromeScriptingLike };
+  chrome?: {
+    runtime?: ChromeRuntimeLike;
+    scripting?: ChromeScriptingLike;
+    extension?: ChromeExtensionLike;
+  };
 }).chrome;
 const runtime = chromeApi?.runtime;
 const scripting = chromeApi?.scripting;
@@ -71,6 +80,11 @@ const statusTrack = document.getElementById("status-track");
 const statusFill = document.getElementById("status-fill");
 const pageTitle = document.getElementById("page-title");
 const cancelButton = document.getElementById("cancel-button") as HTMLButtonElement | null;
+const dismissButton = document.getElementById("dismiss-button") as HTMLButtonElement | null;
+
+if (chromeApi?.extension?.getViews?.({ type: "popup" }).includes(window) === true) {
+  document.documentElement.classList.add("popup");
+}
 
 /** Per-media select values survive a row rebuild (bounded: the panel page lives for a session). */
 const SELECTIONS = new MediaSelections();
@@ -104,6 +118,41 @@ type OutboundEnvelope = MessageEnvelope<ContentToServiceName> | RebuildEnvelope;
 
 function sendToService(envelope: OutboundEnvelope): void {
   void runtime?.sendMessage(envelope).catch(() => undefined);
+}
+
+const settingsView = mountSettingsView(sendToService);
+
+function cancelDownloads(downloads: PanelSnapshot["downloading"]): void {
+  for (const download of downloads) {
+    sendToService(
+      makeContentToServiceEnvelope(MSG.contentToService.AbortDownload, { download_id: download.download_id }),
+    );
+  }
+}
+
+/** When this page last started a download, per media row. */
+const startedAt = new Map<string, number>();
+const CANCEL_GUARD_MS = 1_000;
+
+const downloadsOf = (snapshot: PanelSnapshot | undefined, hash: string): PanelSnapshot["downloading"] =>
+  snapshot?.downloading.filter((entry) => entry.media_hash === hash) ?? [];
+
+/** A row's button starts its download, or stops it while it runs. */
+function syncRowButton(button: HTMLButtonElement, snapshot: PanelSnapshot): void {
+  const { mediaHash, label = "", disabledReason } = button.dataset;
+  if (mediaHash === undefined) return;
+  const busy = downloadsOf(snapshot, mediaHash).length > 0;
+  button.dataset.action = busy ? "cancel" : "download";
+  button.disabled = !busy && disabledReason !== undefined;
+  button.textContent = busy ? "Cancel" : disabledReason !== undefined ? "Unavailable" : "Download";
+  button.setAttribute(
+    "aria-label",
+    busy
+      ? `Cancel the download of ${label}`
+      : disabledReason !== undefined
+        ? `${label}: ${disabledReason}`
+        : `Download ${label}`,
+  );
 }
 
 function formatDuration(duration: string | number | undefined): string | undefined {
@@ -370,14 +419,14 @@ function createSelectors(
       const option = document.createElement("option");
       option.value = String(variant.index);
       option.textContent = variant.label;
-      option.title = variant.container === "mkv"
-        ? "Video-only WEBM rendition. Its AAC audio is muxed into MKV on download"
-        : variant.container !== undefined
-          ? `Native output: ${variant.container.toUpperCase()}`
-          : "Approximate average bitrate of this rendition (not the measured download speed)";
+      option.title = variant.container !== undefined
+        ? `Saved as ${variant.container.toUpperCase()} unless you choose another format`
+        : "Approximate average bitrate of this rendition (not the measured download speed)";
       qualitySelect.append(option);
     }
-    qualitySelect.value = saved?.quality ?? qualitySelect.options[0]?.value ?? "0";
+    qualitySelect.value =
+      saved?.quality ?? String(row.preferred_variant ?? qualitySelect.options[0]?.value ?? "0");
+    if (qualitySelect.selectedIndex < 0) qualitySelect.selectedIndex = 0;
     qualitySelect.addEventListener("change", () => saveSelection(row.hash, { quality: qualitySelect?.value ?? "0" }));
     details.append(qualitySelect);
   }
@@ -399,8 +448,8 @@ function createSelectors(
         : "Auto (native)";
     formatSelect.title = container === "m2ts"
       ? "M2TS keeps the original stream. MP4 losslessly remuxes it when conversion is available"
-      : container === "mkv"
-        ? "Output format (Auto = MKV. Selected WEBM video has AAC audio)"
+      : container !== undefined
+        ? `Output format (Auto = ${container.toUpperCase()})`
         : "Output format (Auto = the selected rendition's native container)";
     if (mp4Option !== undefined) {
       mp4Option.textContent = container === "m2ts" ? "MP4 (lossless remux)" : "MP4";
@@ -463,16 +512,11 @@ function renderRows(snapshot: PanelSnapshot): void {
     const selectors = row.download_disabled_reason === undefined ? createSelectors(row, details) : undefined;
     const qualitySelect = selectors?.qualitySelect;
     const formatSelect = selectors?.formatSelect;
-    if (row.muxNote !== undefined) {
+    for (const text of [row.muxNote, row.liveNote, row.download_disabled_reason]) {
+      if (text === undefined) continue;
       const note = document.createElement("span");
       note.className = "media-note";
-      note.textContent = row.muxNote;
-      details.append(note);
-    }
-    if (row.download_disabled_reason !== undefined) {
-      const note = document.createElement("span");
-      note.className = "media-note";
-      note.textContent = row.download_disabled_reason;
+      note.textContent = text;
       details.append(note);
     }
 
@@ -480,19 +524,18 @@ function renderRows(snapshot: PanelSnapshot): void {
     button.type = "button";
     button.className = "media-download";
     button.dataset.mediaHash = row.hash;
-    button.dataset.disabled = row.download_disabled_reason !== undefined ? "true" : "false";
-    button.disabled =
-      row.download_disabled_reason !== undefined ||
-      snapshot.downloading.some((entry) => entry.media_hash === row.hash);
-    button.textContent = row.download_disabled_reason !== undefined ? "Unavailable" : "Download";
-    button.setAttribute(
-      "aria-label",
-      row.download_disabled_reason !== undefined
-        ? `${row.label}: ${row.download_disabled_reason}`
-        : `Download ${row.label}`,
-    );
+    button.dataset.label = row.label;
+    if (row.download_disabled_reason !== undefined) button.dataset.disabledReason = row.download_disabled_reason;
     button.title = row.download_disabled_reason ?? "";
+    syncRowButton(button, snapshot);
     button.addEventListener("click", () => {
+      const running = downloadsOf(lastSnapshot, row.hash);
+      if (running.length > 0) {
+        // The second click of a double click lands on what has just become the Cancel button.
+        if (Date.now() - (startedAt.get(row.hash) ?? 0) >= CANCEL_GUARD_MS) cancelDownloads(running);
+        return;
+      }
+      startedAt.set(row.hash, Date.now());
       const tabId = lastSnapshot?.tab_id;
       // A row only exists while a tab is active; the guard keeps a stale render from sending an
       // unaddressable command.
@@ -527,9 +570,13 @@ function renderStatus(snapshot: PanelSnapshot): void {
   statusLabel.textContent = presentation.label;
   statusDetail.textContent = presentation.detail ?? "";
 
-  // show cancel button when downloads are in progress
-  const hasActiveDownloads = snapshot.downloading.length > 0;
-  cancelButton.hidden = !hasActiveDownloads;
+  statusDetail.title = presentation.detail ?? "";
+
+  // The rows stop single downloads; this button also reaches those of other tabs.
+  const activeDownloads = snapshot.downloading.length;
+  cancelButton.hidden = activeDownloads === 0;
+  cancelButton.textContent = activeDownloads > 1 ? "Cancel all" : "Cancel";
+  if (dismissButton) dismissButton.hidden = activeDownloads > 0 || snapshot.notifications.length === 0;
 
   if (presentation.percent !== undefined) {
     statusTrack.hidden = false;
@@ -625,10 +672,7 @@ function rememberPreviews(snapshot: PanelSnapshot): void {
 function syncRowButtons(snapshot: PanelSnapshot): void {
   if (!list) return;
   for (const button of Array.from(list.querySelectorAll<HTMLButtonElement>("button.media-download"))) {
-    const hash = button.dataset.mediaHash;
-    if (hash === undefined) continue;
-    const busy = snapshot.downloading.some((entry) => entry.media_hash === hash);
-    button.disabled = button.dataset.disabled === "true" || busy;
+    syncRowButton(button, snapshot);
   }
 }
 
@@ -636,6 +680,7 @@ function render(snapshot: PanelSnapshot): void {
   lastSnapshot = snapshot;
   activeTabId = snapshot.tab_id;
   rememberPreviews(snapshot);
+  if (snapshot.settings !== undefined) settingsView.update(snapshot.settings);
   scheduleQualityProbe(snapshot);
   const enriched = enrichRowsWithMeasuredQuality(snapshot);
   if (!list || !empty || !statusLine || !pageTitle) return;
@@ -666,14 +711,14 @@ list?.addEventListener("focusout", () => {
 // cancel button handler
 cancelButton?.addEventListener("click", () => {
   if (!lastSnapshot) return;
-  // Cancel all active downloads
-  for (const download of lastSnapshot.downloading) {
-    sendToService(
-      makeContentToServiceEnvelope(MSG.contentToService.AbortDownload, { download_id: download.download_id }),
-    );
-  }
+  cancelDownloads(lastSnapshot.downloading);
   // Immediately hide the button to prevent double-clicks
   if (cancelButton) cancelButton.hidden = true;
+});
+
+dismissButton?.addEventListener("click", () => {
+  sendToService(makeContentToServiceEnvelope(MSG.contentToService.RmNotificationsAll, null));
+  dismissButton.hidden = true;
 });
 
 runtime?.onMessage.addListener((message: unknown) => {

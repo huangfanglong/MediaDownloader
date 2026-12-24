@@ -45,7 +45,31 @@ export interface WorkerClientOptions {
   /** Fetch a manifest text in the page context when the worker request is blocked there. */
   onFetchText?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
   /** Fetch a media segment in the page context as base64 when the worker request is blocked. */
-  onFetchBytes?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
+  onFetchBytes?: (request: PageBytesRequest) => Promise<string | undefined>;
+}
+
+export interface PageBytesRequest {
+  download_id: string;
+  url: string;
+  /** `bytes=<start>-<end>` of a byte-range segment; the reply must hold exactly that part. */
+  range?: string;
+}
+
+/** Worker errors arrive either as strings or as {download_id, error} objects. */
+export function workerErrorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object") {
+    const candidate = (error as { error?: unknown }).error;
+    if (typeof candidate === "string") return candidate;
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return String(error);
+    }
+  }
+  return String(error);
 }
 
 export class WorkerClient {
@@ -55,7 +79,7 @@ export class WorkerClient {
   private readonly readyTimeoutMs: number;
   private readonly onLateOutcome?: (outcome: TransferOutcome) => void;
   private readonly onFetchText?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
-  private readonly onFetchBytes?: (request: { download_id: string; url: string }) => Promise<string | undefined>;
+  private readonly onFetchBytes?: (request: PageBytesRequest) => Promise<string | undefined>;
   private readonly pending = new Map<string, PendingDownload>();
   private ready = false;
   private preparing?: Promise<void>;
@@ -247,7 +271,12 @@ export class WorkerClient {
         return;
       }
       if (name === RELAY_MESSAGES.WorkerFetchBytesRequest) {
-        const payload = data as { request_id?: unknown; download_id?: unknown; url?: unknown };
+        const payload = data as {
+          request_id?: unknown;
+          download_id?: unknown;
+          url?: unknown;
+          range?: unknown;
+        };
         if (
           typeof payload?.request_id !== "string" ||
           typeof payload.download_id !== "string" ||
@@ -262,6 +291,7 @@ export class WorkerClient {
             base64 = await this.onFetchBytes?.({
               download_id: payload.download_id as string,
               url: payload.url as string,
+              ...(typeof payload.range === "string" ? { range: payload.range } : {}),
             });
           } catch {
             base64 = undefined;

@@ -102,6 +102,8 @@ export interface MediaItem {
   master_url?: URL;
   /** Media-playlist URL for standalone `m3u8` items. */
   url?: URL;
+  /** Address the page asked for, when the server redirected it to this item's URL. */
+  requested_url?: URL;
   /** Renditions; also carries the direct-response entry for `http_playlist`. */
   playlist?: PlaylistEntry[];
   /** Container demuxer for `m3u8` items. */
@@ -114,6 +116,10 @@ export interface MediaItem {
   supports_byte_ranges?: boolean;
   duration?: MediaDuration;
   has_drm?: boolean;
+  /** Encryption METHOD of an HLS stream (`AES-128`, ...); such streams cannot be downloaded. */
+  encryption?: string;
+  /** A live stream's sliding window: only the part it currently lists can be saved. */
+  is_live?: boolean;
   subtitles?: SubtitleTrack[];
   thumbnail_url?: URL;
   /** Rendered player size when the manifest itself carries no resolution metadata. */
@@ -133,6 +139,10 @@ export interface MediaItem {
   discovery_timestamp_ms: number;
   cache: "default" | "reload";
 }
+
+/** Shown before a download starts and when one is asked for anyway. */
+export const encryptedMediaMessage = (method: string): string =>
+  `Encrypted streams (${method}) are not supported`;
 
 /** Selected tab metadata used for naming, defaults and UI. */
 export interface TabMeta {
@@ -225,6 +235,12 @@ export interface DownloadPlan {
   audio_track_id?: string;
   /** DASH representation index for the audio/video track. */
   entry?: number;
+  /**
+   * Choices for an HLS URL that was not resolved before planning. When it turns out to be a master
+   * playlist the worker picks the rendition and its audio track with these.
+   */
+  preferred_height?: number;
+  audio_preference?: { strategy: "original" | "user_language"; languages: string[] };
   content_length?: number;
   audio_content_length?: number;
   size?: number;
@@ -251,6 +267,13 @@ export interface DownloadProgress {
  */
 export const PROGRESS_INTERVAL_MS = 500;
 
+/** Why a finished file is not the whole media; the user has to be told. */
+export type IncompleteReason =
+  /** Some segments stayed unavailable after every retry and were left out. */
+  | { kind: "missing_segments"; missing: number; total: number; seconds?: number }
+  /** A live stream: only the window it listed at that moment was saved. */
+  | { kind: "live_window"; seconds?: number };
+
 /** Output of one transfer, as returned by the worker to the service worker. */
 export interface TransferOutcome {
   /** Set when the transfer was cancelled before producing a file. */
@@ -259,6 +282,8 @@ export interface TransferOutcome {
   ending_reason?: EndingReason;
   /** Final container extension actually produced by the worker (may differ from the plan when a remuxer is unavailable). */
   output_extension?: string;
+  /** Set when the saved file does not contain the whole media. */
+  incomplete?: IncompleteReason;
   /** OPFS file name of the assembled output (removed after saving). */
   internal_filename?: string;
   /** Blob URL handed to chrome.downloads. */

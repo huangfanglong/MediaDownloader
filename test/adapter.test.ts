@@ -10,6 +10,7 @@ import {
   instagramShortcode,
 } from "../src/extension/page-hook.js";
 import { installContentBridge, itemFromHint } from "../src/extension/content-script.js";
+import { createDefaultSettings } from "../src/settings/local.js";
 import { classifyHintUrl } from "../src/extension/media-hint.js";
 import {
   buildPanelSnapshot,
@@ -229,6 +230,17 @@ describe("content-script adapter (ISOLATED world)", () => {
     dispose();
   });
 
+  it("takes a referer from the page only for the page's own site", () => {
+    const referer = (value: string): [string | null, string | null] => {
+      const hint = { url: "https://cdn.test/one.mp4", kind: "file", source: "video", referer: value };
+      const headers = itemFromHint(hint as never, "https://page.test/watch")?.sent_headers;
+      return [headers?.get("referer") ?? null, headers?.get("origin") ?? null];
+    };
+    expect(referer("https://page.test/embed")).toEqual(["https://page.test/embed", "https://page.test"]);
+    expect(referer("https://bank.test/account")[0]).toBe("https://page.test/watch");
+    expect(referer("https://bank.test/account")[1]).not.toBe("https://bank.test");
+  });
+
   it("bounds the page-supplied envelope title and referer like the per-hint fields", () => {
     const sent: Envelope[] = [];
     const runtime = {
@@ -423,6 +435,24 @@ describe("panel snapshot (UI contract)", () => {
       label: "M2TS · 1920x1080",
       container: "m2ts",
     });
+  });
+
+  it("names the container a stream is saved in, not the one its segments have", () => {
+    const audio = new URL("https://cdn.test/audio.m3u8");
+    const shown = (track: URL | false, preferred_av_muxer: "mp4" | "mkv"): Array<string | undefined> => {
+      const media = item({
+        type: "m3u8_playlist",
+        extension: "m2ts",
+        playlist: [{ demuxer: "mp4", quality: {}, av: { video: new URL("https://cdn.test/v.m3u8"), audio: track } }],
+      });
+      const settings = { ...createDefaultSettings(), preferred_av_muxer };
+      const [row] = buildPanelSnapshot({ media: [media], downloading: new Map(), notifications: new Map(), settings }).media;
+      return [row?.extension, row?.label.split(".").at(-1), row?.variants?.[0]?.container, row?.muxNote];
+    };
+    expect(shown(false, "mp4")).toEqual(["m2ts", "m2ts", "m2ts", undefined]);
+    // Separate audio has to be merged, and MPEG-TS is not what comes out of that.
+    expect(shown(audio, "mp4")).toEqual(["mp4", "mp4", "mp4", undefined]);
+    expect(shown(false, "mkv")).toEqual(["mkv", "mkv", "mkv", undefined]);
   });
 
   it("shows a human-readable format instead of the internal media type", () => {

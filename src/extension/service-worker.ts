@@ -10,7 +10,6 @@
  */
 import type {
   BrowserGateway,
-  DownloadItem,
   Envelope,
   TabInfo,
   WebRequestDetails,
@@ -22,12 +21,13 @@ import type {
   TabMeta,
   TransferOutcome,
 } from "../core/types.js";
-import { PROGRESS_INTERVAL_MS, httpFailureReason, otherFailureReason, userAbortReason, type EndingReason } from "../core/types.js";
 import {
-  IN_PROGRESS_PERCENT_MAX,
-  clampPercent,
-  percentFromBytes,
-} from "../core/progress.js";
+  PROGRESS_INTERVAL_MS,
+  encryptedMediaMessage,
+  httpFailureReason,
+  otherFailureReason,
+  userAbortReason,
+} from "../core/types.js";
 import { Channel } from "../protocol/channels.js";
 import { MSG, parseDoDownloadPayload, type DoDownloadPayload } from "../protocol/messages.js";
 import { decode, encode } from "../protocol/serde.js";
@@ -35,43 +35,25 @@ import { buildPanelSnapshot, type PanelSnapshot } from "./panel-snapshot.js";
 import { debugInfo } from "./log.js";
 import { filterFocusedMedia, focusKey, type MediaFocusState } from "./focus.js";
 import { releaseMatchingMedia, restoreMatchingMedia } from "./playback-coordination.js";
-import { REBUILD_MESSAGES, RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
+import { REBUILD_MESSAGES } from "../protocol/rebuild-messages.js";
 import type { Result } from "../core/option.js";
 import { isErr } from "../core/option.js";
 import { DiscoveryEngine, SNIFF_RESOURCE_TYPES, type BehaviourGate } from "../discovery/engine.js";
 import { buildPlan } from "../plan/build.js";
 import { applyOutputFormat, normalizeOutputFormat, type OutputFormat } from "../plan/output-format.js";
-import { buildPreviewPlan } from "../plan/strategies.js";
-import {
-  buildCorsResponseRule,
-  fetchBytes,
-  headersForPlan,
-  isCredentialHeader,
-  scopedHeadersFor,
-  type FetchLike,
-} from "../transfer/fetch.js";
+import { fetchBytes, type FetchLike } from "../transfer/fetch.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
-import { isMediaOutputExtension } from "../transfer/media-extensions.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
-import { declaredSize, isRangeBoundCdn } from "../transfer/ranged.js";
-import { checkRangeResponse } from "../transfer/range-integrity.js";
+import { isRangeBoundCdn } from "../transfer/ranged.js";
 import {
   isSafeManifestUrl,
-  isSafeManifestChildUrl,
   manifestEnrichmentAllowed,
   observedRequestKey,
 } from "../transfer/url-safety.js";
-import {
-  buildDownloadRequest,
-  composeFilename,
-  mapDownloadTerminalState,
-  type DownloadTerminalState,
-} from "../transfer/save.js";
+import { buildDownloadRequest, composeFilename } from "../transfer/save.js";
 import { DownloadQueue } from "../transfer/queue.js";
 import {
   createDefaultSettings,
-  applySetDefaultAction,
-  applySettingsMutation,
   decodeState,
   effectiveDefaultAction,
   encodeState,
@@ -81,20 +63,32 @@ import {
 } from "../settings/local.js";
 import type { PersistentSettings } from "../settings/local.js";
 import { isFlagEnabled, rulesetUrl, type Behaviours } from "../settings/flags.js";
+import { composeContextMenuItems, MEDIA_MENU_PREFIX, type ContextMenuItem } from "./context-menu.js";
+import type { BadgeCounts } from "./badge.js";
+import { BrowserSaver } from "./browser-save.js";
+import { PageContext } from "./page-context.js";
+import { validateDownloadPlan } from "./plan-validation.js";
 import {
-  composeContextMenuItems,
-  contextMenuSignature,
-  MEDIA_MENU_PREFIX,
-  type ContextMenuItem,
-} from "./context-menu.js";
-import { computeBadge, type BadgeBackgroundColor } from "./badge.js";
-import { PendingDownloadNames } from "./download-names.js";
-import { createWorkerChannel, WorkerClient } from "./worker-client.js";
+  applyDownloadProgress,
+  createSessionState,
+  interruptedDownloadName,
+  reconcileRestoredSession,
+  redactSessionForStorage,
+  type DownloadedRecord,
+  type DownloadingEntry,
+  type NotificationRecord,
+  type SessionState,
+} from "./session-state.js";
+import { reportFinished } from "./download-report.js";
+import { applySettingsCommand, decodeMaybe } from "./settings-commands.js";
+import { collectTabMeta } from "./tab-meta.js";
+import { TabPreviews } from "./tab-previews.js";
+import { Toolbar } from "./toolbar.js";
+import { createWorkerChannel, WorkerClient, workerErrorMessage } from "./worker-client.js";
+import { isRelayStreamMessage, WorkerRelay } from "./worker-relay.js";
 import { SessionPublisher } from "./session-publisher.js";
 import { openOpfsRoot, removeStagedFile, type OpfsRoot } from "./staging.js";
 import { detectPlatform, type PlatformProfile } from "./platform.js";
-import { loadSmartnaming, materializeRule, selectRule } from "../naming/rules.js";
-import { isSafePathComponent } from "../naming/safe-path.js";
 import { HeaderReplay, normalizeHeaderReplayUrl } from "./header-replay.js";
 import { ManifestEnrichment } from "./manifest-enrichment.js";
 import { TabHealing } from "./tab-healing.js";
@@ -104,92 +98,6 @@ export const PERSISTENT_KEY = "global_persistent_state";
 export const SESSION_KEY = "global_session_state";
 /** Offscreen document that hosts the download worker. */
 export const OFFSCREEN_URL = "/factory/factory.html";
-
-export interface DownloadingEntry {
-  bitrate: number;
-  status: "queuing" | "downloading" | "finalizing";
-  download_args: DownloadPlan;
-  media: MediaItem;
-  meta: TabMeta;
-  percent?: number;
-  fetched_bytes_count?: number;
-  output_duration_s?: number;
-  /** Timestamp of the last byte sample; used only for interval download speed. */
-  progress_sample_at?: number;
-}
-
-export function applyDownloadProgress(entry: DownloadingEntry, progress: DownloadProgress, now: number): void {
-  if (progress.status === "finalizing") {
-    entry.status = "finalizing";
-    return;
-  }
-  if (progress.status !== "downloading") return;
-  entry.status = "downloading";
-  if (progress.percent !== undefined && progress.percent.is_known) {
-    // Receiving boundary: the wire unit is 0..100 (core/progress.ts), so never persist a wild value.
-    const percent = clampPercent(progress.percent.value);
-    if (percent !== undefined) entry.percent = percent;
-  }
-  if (progress.output_duration_s !== undefined) entry.output_duration_s = progress.output_duration_s;
-  const fetched = progress.fetched_bytes_count;
-  if (fetched === undefined || !Number.isFinite(fetched) || fetched < 0) return;
-  const previousBytes = entry.fetched_bytes_count;
-  const previousAt = entry.progress_sample_at;
-  if (previousBytes !== undefined && fetched < previousBytes) entry.bitrate = 0;
-  if (
-    previousBytes !== undefined &&
-    previousAt !== undefined &&
-    fetched >= previousBytes &&
-    now > previousAt
-  ) {
-    entry.bitrate = (fetched - previousBytes) * 8 * 1000 / (now - previousAt);
-  }
-  entry.fetched_bytes_count = fetched;
-  entry.progress_sample_at = now;
-}
-
-export interface NotificationRecord {
-  type:
-    | "tos"
-    | "download_error"
-    | "download_interrupted"
-    | "download_success"
-    | "limit_youtube"
-    | "no_youtube"
-    | "youtube_403";
-  timestamp?: number;
-  details?: string;
-  message?: string;
-  url?: URL;
-  favicon?: URL;
-  media_type?: string;
-  has_drm?: boolean;
-}
-
-export interface DownloadedRecord {
-  downloaded_id: string;
-  path: string;
-  browser_download_id: number;
-  media_hash: string;
-  download_timestamp: number;
-  origin_url: string | null;
-  origin_favicon_url: string | null;
-  has_drm: boolean;
-  subdir?: string;
-}
-
-export interface TabDiscovered {
-  meta?: TabMeta;
-  media: Map<string, MediaItem>;
-}
-
-export interface SessionState {
-  current_win_tab: { tab_id?: number; win_id?: number };
-  discovered: Map<number, TabDiscovered>;
-  downloading: Map<string, DownloadingEntry>;
-  notifications: Map<string, NotificationRecord>;
-  transient_history: DownloadedRecord[];
-}
 
 export interface ServiceWorkerOptions {
   gateway: BrowserGateway;
@@ -206,14 +114,6 @@ export interface ServiceWorkerOptions {
   /** Overall transfer deadline in ms; overridable so tests can exercise the expiry path. */
   transferDeadlineMs?: number;
 }
-
-const createSessionState = (): SessionState => ({
-  current_win_tab: {},
-  discovered: new Map(),
-  downloading: new Map(),
-  notifications: new Map(),
-  transient_history: [],
-});
 
 /** Per-row choices a download command carries; absent fields fall back to settings/defaults. */
 interface DownloadSelection {
@@ -241,10 +141,11 @@ export class MediaDownloaderService {
   private readonly ready: Promise<void>;
   /** Focused media identities reported by the page (QOL: show the playing clip only). */
   private readonly focusByTab = new Map<number, MediaFocusState>();
-  /** Direct video tracks seen per tab, used to give manifest rows a hover preview. */
-  private readonly previewsByTab = new Map<number, { byAsset: Map<string, string> }>();
-  /** Exact names to re-assert for extension-originated blob downloads. */
-  private readonly pendingDownloadNames = new PendingDownloadNames();
+  private readonly previews = new TabPreviews();
+  private readonly saver: BrowserSaver;
+  private readonly pageContext: PageContext;
+  private readonly relay: WorkerRelay;
+  private readonly toolbar: Toolbar;
   private readonly enriching = new Set<string>();
   private readonly headerReplay: HeaderReplay;
   private readonly manifests: ManifestEnrichment;
@@ -257,15 +158,8 @@ export class MediaDownloaderService {
   private readonly lastProgressEmitAt = new Map<string, number>();
   /** Whether the last accepted worker update carried a determinate percentage. */
   private readonly lastProgressWasKnown = new Map<string, boolean>();
-  /** Page-relay request id -> download id (review: protected CDNs). */
-  private readonly relayRequests = new Map<
-    string,
-    { downloadId: string; tabId?: number; frameId?: number }
-  >();
   /** Downloads the user cancelled; their relay teardown is not a transfer failure. */
   private readonly userCancelled = new Set<string>();
-  /** Plans whose save is currently a browser-level download; the Cancel button stops it there. */
-  private readonly activeBrowserSaveIds = new Map<string, number>();
   /**
    * Cancels work the service itself drives for a download (the bounded-range path fetches and
    * stages here rather than in the download worker, which has its own abort message).
@@ -281,14 +175,8 @@ export class MediaDownloaderService {
   private lastSnapshotSignature = "";
   /** Per-page-load panel nonce; a new panel must be answered even when nothing changed. */
   private lastPanelInstance: string | null = null;
-  /** Last applied badge values; Chrome API calls are skipped when nothing changed. */
-  private lastBadgeText?: string;
-  private lastBadgeBackground?: string;
-  private lastBadgeTextColor?: string;
-  /** Last menu projection applied to the browser; undefined until this worker applies one. */
-  private appliedContextMenu: string | undefined;
-  /** Serialises menu rebuilds so a `removeAll`/`create` pair cannot interleave with another. */
-  private contextMenuTail: Promise<void> = Promise.resolve();
+  /** Open panels by nonce, with the time of their last poll. */
+  private readonly panelPolls = new Map<string, number>();
   private markReady!: () => void;
   /** Window that currently owns keyboard focus, plus each window's last active tab. */
   private focusedWindowId: number | undefined;
@@ -304,7 +192,6 @@ export class MediaDownloaderService {
     this.platform =
       options.platform ??
       detectPlatform({
-        hasBrowserNamespace: typeof (globalThis as { browser?: unknown }).browser !== "undefined",
         userAgent: globalThis.navigator?.userAgent ?? "",
         hasSidePanel: typeof (this.gateway as { sidePanel?: unknown }).sidePanel !== "undefined",
       });
@@ -312,12 +199,18 @@ export class MediaDownloaderService {
       enabled: (flag, host) => isFlagEnabled(this.settings.remote_behaviours, flag, host),
     };
     this.engine = new DiscoveryEngine({ flags: gate, now: this.now });
-    this.headerReplay = new HeaderReplay(this.gateway.network, this.now);
+    this.headerReplay = new HeaderReplay(this.gateway.network, this.now, this.gateway.runtime.id);
     this.manifests = new ManifestEnrichment(this.fetchImpl, this.engine, this.now, () => ({
       strategy: this.settings.preferred_audio_strategy,
       languages: this.settings.preferred_audio_languages,
     }));
     this.tabHealing = new TabHealing(this.gateway);
+    this.saver = new BrowserSaver(this.gateway);
+    this.toolbar = new Toolbar(this.gateway, () => this.contextMenuItems());
+    this.pageContext = new PageContext({
+      gateway: this.gateway,
+      entryFor: (downloadId) => this.session.downloading.get(downloadId),
+    });
     this.queue =
       options.queue ??
       new DownloadQueue(
@@ -328,7 +221,7 @@ export class MediaDownloaderService {
     this.worker =
       options.workerClient ??
       new WorkerClient({
-        channel: createWorkerChannel((name) => this.gateway.workerBus.openWorkerChannel()),
+        channel: createWorkerChannel(() => this.gateway.workerBus.openWorkerChannel()),
         offscreen: this.gateway.offscreen,
         offscreenUrl: this.gateway.runtime.getUrl(OFFSCREEN_URL),
         onLateOutcome: (outcome) => {
@@ -337,9 +230,16 @@ export class MediaDownloaderService {
             .then((root) => root ? removeStagedFile(root, outcome.internal_filename as string) : undefined)
             .catch(() => undefined);
         },
-        onFetchText: (request) => this.fetchTextViaPage(request.download_id, request.url),
-        onFetchBytes: (request) => this.fetchBytesViaPage(request.download_id, request.url),
+        onFetchText: (request) => this.pageContext.fetchText(request.download_id, request.url),
+        onFetchBytes: (request) =>
+          this.pageContext.fetchBytes(request.download_id, request.url, request.range),
       });
+    this.relay = new WorkerRelay({
+      runtime: this.gateway.runtime,
+      worker: this.worker,
+      fetchImpl: this.fetchImpl,
+      onProgress: (downloadId, progress) => this.onProgress(downloadId, progress),
+    });
     this.refreshRemoteRuleset = options.refreshRemoteRuleset === true;
 
     this.ready = new Promise<void>((resolve) => {
@@ -355,7 +255,7 @@ export class MediaDownloaderService {
     this.subscribeWebRequest();
     this.subscribeTabs();
     this.subscribeMessages();
-    this.subscribeDownloadNames();
+    this.disposers.push(this.saver.keepNames());
     this.subscribeContextMenuClicks();
     // On install/update every already-open tab still runs the PREVIOUS extension context's
     // content scripts. Force a fresh injection there so updates do not silently kill detection.
@@ -406,11 +306,6 @@ export class MediaDownloaderService {
     } catch (error) {
       console.error("[media-downloader] service worker publish failed", error);
     }
-    if (this.refreshRemoteRuleset) {
-      await this.refreshRemoteRulesetIfDue().catch((error: unknown) => {
-        console.warn("[media-downloader] remote ruleset refresh failed", error);
-      });
-    }
     try {
       void this.tabHealing.heal();
     } catch (error) {
@@ -418,6 +313,13 @@ export class MediaDownloaderService {
     }
     console.info("[media-downloader] service worker ready");
     this.markReady();
+    // Every event handler waits for `ready`, so nothing that depends on a remote host may run
+    // before it: an unresponsive ruleset server used to stop detection and leave the panel empty.
+    if (this.refreshRemoteRuleset) {
+      void this.refreshRemoteRulesetIfDue().catch((error: unknown) => {
+        console.warn("[media-downloader] remote ruleset refresh failed", error);
+      });
+    }
   }
 
   stop(): void {
@@ -425,7 +327,12 @@ export class MediaDownloaderService {
     this.worker.dispose();
   }
 
-  /** Refresh the remote behaviour ruleset at most once per day; failures are throttled too. */
+  /**
+   * Refresh the remote behaviour ruleset at most once per day, in the background.
+   *
+   * The attempt is recorded before the request, so a worker that is stopped while waiting does not
+   * contact the server again on every start. The request carries no cookies and is time-limited.
+   */
   private async refreshRemoteRulesetIfDue(): Promise<void> {
     const now = this.now();
     if (
@@ -434,33 +341,29 @@ export class MediaDownloaderService {
     ) {
       return;
     }
+    this.settings = { ...this.settings, ruleset_last_refresh_ms: now };
+    await this.persistSettings();
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), RULESET_TIMEOUT_MS);
     try {
       const fetched = await fetchBytes(
         this.fetchImpl,
         rulesetUrl(),
-        { headers: new Headers() },
-        { maxBytes: 2 * 1024 * 1024, redirect: "error" },
+        { headers: new Headers(), credentials: "omit" },
+        { maxBytes: 2 * 1024 * 1024, redirect: "error", signal: controller.signal },
       );
-      if (fetched.tag === "Ok") {
-        try {
-          const parsed = parseRemoteRuleset(
-            JSON.parse(new TextDecoder().decode(fetched.value.bytes)) as unknown,
-          );
-          if (parsed !== undefined) {
-            this.settings = applyRemoteRuleset(this.settings, parsed, now);
-            await this.persistSettings();
-            await this.publish();
-            return;
-          }
-        } catch {
-          // Fall through to record the failed attempt.
-        }
-      }
-    } catch {
-      // Fall through to record the failed attempt.
+      if (fetched.tag === "Err") return;
+      const parsed = parseRemoteRuleset(
+        JSON.parse(new TextDecoder().decode(fetched.value.bytes)) as unknown,
+      );
+      if (parsed === undefined) return;
+      this.settings = applyRemoteRuleset(this.settings, parsed, now);
+      await this.persistSettings();
+      await this.publish();
+    } finally {
+      clearTimeout(timer);
     }
-    this.settings = { ...this.settings, ruleset_last_refresh_ms: now };
-    await this.persistSettings();
   }
 
   // -------------------------------------------------------------------------
@@ -542,30 +445,15 @@ export class MediaDownloaderService {
       currentTab === undefined ? undefined : this.focusByTab.get(currentTab),
       this.now(),
     );
-    const mediaCount = visibleMedia.length;
-    const badge = computeBadge({
-      notificationCount: this.session.notifications.size,
+    const badge: BadgeCounts = {
+      notificationCount: [...this.session.notifications.values()].filter(
+        (record) => record.seen_by === undefined,
+      ).length,
       downloadingCount: this.session.downloading.size,
-      mediaCount,
-    });
-    // These calls are IPC; a publish storm (or a progress tick) rarely changes the badge.
-    if (badge.text !== this.lastBadgeText) {
-      this.lastBadgeText = badge.text;
-      await this.gateway.action.setBadgeText({ text: badge.text }).catch(() => undefined);
-    }
-    const background = badgeBackgroundKey(badge.backgroundColor);
-    if (background !== undefined && background !== this.lastBadgeBackground) {
-      this.lastBadgeBackground = background;
-      await this.gateway.action
-        .setBadgeBackgroundColor({ color: badge.backgroundColor as BadgeBackgroundColor })
-        .catch(() => undefined);
-    }
-    const textColor = badge.text === "" ? undefined : badge.textColor ?? "white";
-    if (textColor !== undefined && textColor !== this.lastBadgeTextColor) {
-      this.lastBadgeTextColor = textColor;
-      await this.gateway.action.setBadgeTextColor({ color: textColor }).catch(() => undefined);
-    }
-    await this.refreshContextMenu();
+      mediaCount: visibleMedia.length,
+    };
+    await this.toolbar.showBadge(badge);
+    await this.toolbar.showMenu();
     this.refreshKeepAlive();
   }
 
@@ -675,7 +563,7 @@ export class MediaDownloaderService {
         void this.ready.then(() => {
           this.engine.clearTab(tabId);
           this.focusByTab.delete(tabId);
-          this.previewsByTab.delete(tabId);
+          this.previews.clear(tabId);
           this.observedRequests.delete(tabId);
           this.session.discovered.delete(tabId);
           if (this.session.current_win_tab.tab_id === tabId) this.session.current_win_tab = {};
@@ -690,7 +578,7 @@ export class MediaDownloaderService {
           // The original drops the tab's discovered media on main-frame navigation.
           this.engine.clearTab(tabId);
           this.focusByTab.delete(tabId);
-          this.previewsByTab.delete(tabId);
+          this.previews.clear(tabId);
           this.observedRequests.delete(tabId);
           this.session.discovered.delete(tabId);
           void this.publish();
@@ -754,67 +642,12 @@ export class MediaDownloaderService {
     let accepted = false;
     try {
       await this.ready;
-      const payload = envelope.msg.data as {
-        request_id?: unknown;
-        data?: unknown;
-        total?: unknown;
-        error?: unknown;
-      } | undefined;
-      const requestId = typeof payload?.request_id === "string" ? payload.request_id : undefined;
-      if (requestId !== undefined) {
-        const entry = this.relayRequests.get(requestId);
-        const senderTabId = sender.tab?.id;
-        const senderFrameId = sender.frameId ?? 0;
-        const belongs =
-          entry !== undefined &&
-          (entry.tabId === undefined || entry.tabId === senderTabId) &&
-          (entry.frameId === undefined || entry.frameId === senderFrameId);
-        if (entry !== undefined && belongs) {
-          if (envelope.msg.name === RELAY_MESSAGES.MediaStreamChunk) {
-            if (typeof payload?.data === "string") {
-              const total = typeof payload.total === "number" && Number.isFinite(payload.total) && payload.total > 0
-                ? payload.total
-                : undefined;
-              this.worker.sendRelayChunk(entry.downloadId, base64ToBytes(payload.data), total);
-              accepted = true;
-            }
-          } else if (envelope.msg.name === RELAY_MESSAGES.MediaStreamEnd) {
-            this.worker.endRelay(entry.downloadId);
-            accepted = true;
-          } else if (envelope.msg.name === RELAY_MESSAGES.MediaStreamError) {
-            console.warn("[media-downloader] page relay failed", payload?.error);
-            this.relayRequests.delete(requestId);
-            this.worker.abortRelay(entry.downloadId);
-            accepted = true;
-          }
-        }
-      }
+      accepted = this.relay.accept(envelope, sender);
     } catch (error) {
       console.warn("[media-downloader] page relay message failed", error);
     } finally {
       respond({ accepted });
     }
-  }
-
-  /**
-   * Blob downloads from an extension page can be renamed by Chrome's filename determination
-   * (the observed symptom was a video saved as .txt). Re-assert the exact composed name for our
-   * own blob URLs; the mapping is populated immediately before downloads.download().
-   */
-  private subscribeDownloadNames(): void {
-    this.disposers.push(
-      this.gateway.downloads.onDeterminingFilename((item, suggest) => {
-        // Match by download id first, then by blob URL; only then fall back to the pending order
-        // (Chrome raises one event per download in start order, so the oldest name is the right
-        // one - picking the newest handed two racing downloads the same name).
-        const filename = this.pendingDownloadNames.resolve(item);
-        if (filename === undefined) return;
-        const extension = filename.includes(".") ? filename.slice(filename.lastIndexOf(".") + 1) : "";
-        const proposed = item.filename.includes(".") ? item.filename.slice(item.filename.lastIndexOf(".") + 1) : "";
-        console.info("[media-downloader] filename hook", proposed, "->", extension);
-        suggest({ filename, conflictAction: "uniquify" });
-      }),
-    );
   }
 
   /**
@@ -844,77 +677,6 @@ export class MediaDownloaderService {
     await this.startDownloadFor(media, meta);
   }
 
-  /** A stable id shared by a manifest and its sibling direct track (Twitter amplify videos). */
-  private previewAssetKey(raw: string): string | undefined {
-    try {
-      const url = new URL(raw);
-      const amplify = /\/amplify_video\/(\d+)\//u.exec(url.pathname);
-      if (amplify?.[1] !== undefined) return `tw:${amplify[1]}`;
-      return undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Record direct video tracks so later manifest rows can preview them on hover. */
-  private rememberPreview(tabId: number, item: MediaItem): void {
-    const candidates: string[] = [];
-    if (item.preview_url !== undefined) candidates.push(item.preview_url.href);
-    if (item.type === "http_playlist") {
-      for (const entry of item.playlist ?? []) {
-        const video = entry.av?.video;
-        if (video !== undefined && video !== false) candidates.push(video.href);
-      }
-    }
-    const direct = candidates.filter((raw) => {
-      try {
-        const path = new URL(raw).pathname;
-        if (/\.(?:m3u8|mpd)(?:$|[?#])/iu.test(path)) return false;
-        // Twitter splits muxed media into /vid/ and /aud/ tracks; never use audio as a preview.
-        if (/\/(?:aud|audio|mp4a)\//iu.test(path)) return false;
-        return /\/(?:vid|video|media)\//iu.test(path) || /\.(?:mp4|m4v|webm|mov)(?:$|[?#])/iu.test(path);
-      } catch {
-        return false;
-      }
-    });
-    if (direct.length === 0) return;
-    let state = this.previewsByTab.get(tabId);
-    if (state === undefined) {
-      state = { byAsset: new Map() };
-      this.previewsByTab.set(tabId, state);
-    }
-    for (const raw of direct) {
-      const asset = this.previewAssetKey(raw);
-      if (asset !== undefined && !state.byAsset.has(asset)) state.byAsset.set(asset, raw);
-    }
-  }
-
-  /** Preview URL for an item that did not carry one from its adapter. */
-  private previewForItem(tabId: number, item: MediaItem): string | undefined {
-    const state = this.previewsByTab.get(tabId);
-    if (state === undefined) return undefined;
-    const urls = [
-      ...(item.master_url !== undefined ? [item.master_url.href] : []),
-      ...(item.url !== undefined ? [item.url.href] : []),
-      ...(item.playlist ?? []).flatMap((entry) => {
-        const result: string[] = [];
-        if (entry.av?.video !== undefined && entry.av.video !== false) result.push(entry.av.video.href);
-        if (entry.av?.audio !== undefined && entry.av.audio !== false) result.push(entry.av.audio.href);
-        return result;
-      }),
-    ];
-    for (const raw of urls) {
-      const asset = this.previewAssetKey(raw);
-      if (asset === undefined) continue;
-      const preview = state.byAsset.get(asset);
-      if (preview !== undefined) return preview;
-    }
-    // No tab-wide fallback: an unmatched row stays poster-only rather than showing another
-    // video's preview. Non-Twitter sibling mapping happens in the page adapter, where the two
-    // hints came from the same page snapshot.
-    return undefined;
-  }
-
   // -------------------------------------------------------------------------
   // Discovery
   // -------------------------------------------------------------------------
@@ -935,6 +697,7 @@ export class MediaDownloaderService {
     tabId: number;
     frameId: number;
     type: string;
+    method?: string;
     initiator?: string;
     statusCode?: number;
     timeStamp: number;
@@ -947,6 +710,7 @@ export class MediaDownloaderService {
       tabId: details.tabId,
       frameId: details.frameId,
       type: details.type,
+      ...(details.method !== undefined ? { method: details.method } : {}),
       timeStamp: details.timeStamp,
       statusCode: details.statusCode ?? 200,
       responseHeaders: (details.responseHeaders ?? []).map((header) => ({
@@ -956,7 +720,7 @@ export class MediaDownloaderService {
       ...(details.initiator ? { initiator: details.initiator } : {}),
     });
     if (!item) return;
-    this.rememberPreview(details.tabId, item);
+    this.previews.remember(details.tabId, item);
     debugInfo("detected", item.type, mediaUrl(item), "tab", details.tabId);
     this.normaliseDetectedUrls(item);
 
@@ -974,6 +738,12 @@ export class MediaDownloaderService {
       return;
     }
     await this.enrichIfNeeded(item, details.tabId);
+    // A guessed JSON manifest is only registered once its body confirmed it; until then there is
+    // nothing to show. (An enriched item changes its hash, a repeated response is a new object.)
+    const listed = [...this.engine.mediaForTab(details.tabId).values()].some(
+      (candidate) => candidate === item || candidate.hash === item.hash,
+    );
+    if (!listed) return;
 
     await this.ensureTabMeta(details.tabId).catch(() => undefined);
     const tab = this.engine.mediaForTab(details.tabId);
@@ -1016,81 +786,12 @@ export class MediaDownloaderService {
     }
   }
 
-  /** Capture page title/thumbnail and the smart-naming rule for a tab. */
+  /** Remember page title, thumbnail and naming rule once per page. */
   private async ensureTabMeta(tabId: number): Promise<void> {
-    const existing = this.session.discovered.get(tabId);
-    if (existing?.meta) return;
-    const tab = await this.gateway.tabs.get(tabId);
-    if (!tab?.url) return;
-    const selected = selectRule(loadSmartnaming(this.settings.smartnaming.source), tab.url);
-    let selectorValue: string | null = null;
-    if (selected.selector) {
-      selectorValue =
-        (await this.gateway.scripting
-          .executeInTab(
-            tabId,
-            (selector: string) => document.querySelector(selector)?.textContent ?? null,
-            [selected.selector],
-          )
-          .catch(() => null)) ?? null;
-    }
-    // NOTE: the injected function is serialised; it must not reference module imports.
-    const metadata = await this.gateway.scripting
-      .executeInTab(
-        tabId,
-        (forceDocTitle: boolean) => {
-          const candidates: Array<{ selector: string; attribute: string }> = [
-            { selector: "#vp-preview", attribute: "data-thumb" },
-            { selector: "video", attribute: "poster" },
-            { selector: "meta[name*=':image' i], meta[property*=':image' i]", attribute: "content" },
-            { selector: "link[rel='image_src'], link[rel='thumbnail'], link[as='image']", attribute: 'href' },
-          ];
-          let thumbnail: string | undefined;
-          for (const candidate of candidates) {
-            for (const element of Array.from(document.querySelectorAll(candidate.selector))) {
-              const value = element.getAttribute(candidate.attribute);
-              if (typeof value === "string" && value.length > 0) {
-                thumbnail = value;
-                break;
-              }
-            }
-            if (thumbnail) break;
-          }
-          let title: string | undefined = document.title || undefined;
-          if (!forceDocTitle || !title) {
-            const metaTitle = document.querySelector("meta[name*=':title' i], meta[property*=':title' i]");
-            const content = metaTitle?.getAttribute("content");
-            if (content) title = content;
-          }
-          return { title, thumbnail };
-        },
-        [selected.force_doc_title],
-      )
-      .catch(() => undefined);
-    const smartnamingRule = materializeRule(selected, selectorValue, this.settings.download_directory);
-    const optionalUrl = (raw: unknown, base?: string): URL | undefined => {
-      if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
-      try {
-        return base === undefined ? new URL(raw) : new URL(raw, base);
-      } catch {
-        return undefined;
-      }
-    };
-    const pageUrl = optionalUrl(tab.url);
-    const thumbnailUrl = optionalUrl(metadata?.thumbnail, tab.url);
-    const faviconUrl = optionalUrl(tab.favIconUrl, tab.url);
-    const meta: TabMeta = {
-      incognito: tab.incognito ?? false,
-      tab_id: tabId,
-      default_action: effectiveDefaultAction(this.settings, tab.url),
-      smartnaming_rule: smartnamingRule,
-      ...(typeof metadata?.title === "string" ? { title: metadata.title } : {}),
-      ...(pageUrl ? { url: pageUrl } : {}),
-      ...(faviconUrl ? { favicon_url: faviconUrl } : {}),
-      ...(thumbnailUrl ? { thumbnail_url: thumbnailUrl } : {}),
-    };
-    const registry = this.engine.mediaForTab(tabId);
-    this.session.discovered.set(tabId, { media: new Map(registry), meta });
+    if (this.session.discovered.get(tabId)?.meta) return;
+    const meta = await collectTabMeta(this.gateway, this.settings, tabId);
+    if (meta === undefined) return;
+    this.session.discovered.set(tabId, { media: new Map(this.engine.mediaForTab(tabId)), meta });
   }
 
   /**
@@ -1121,6 +822,11 @@ export class MediaDownloaderService {
     const name = envelope.msg?.name;
     const data = envelope.msg?.data;
     if (envelope.channel === Channel.FromContentToService) {
+      const settingsChange = applySettingsCommand(name, data, this.settings);
+      if (settingsChange !== undefined) {
+        if (settingsChange.changed) await this.settingsChanged(settingsChange.state);
+        return;
+      }
       switch (name) {
         case MSG.contentToService.DoDownload: {
           const payload = parseDoDownloadPayload(data);
@@ -1156,8 +862,10 @@ export class MediaDownloaderService {
           // the worker was asleep) identifies itself with a per-page-load nonce; anything else is
           // a recovery poll that only needs an answer when the snapshot actually changed.
           const instance = panelInstanceOf(data);
+          const seen = instance !== null && this.noteNotificationsSeen(instance);
           this.pushPanelSnapshot(instance === null || instance !== this.lastPanelInstance);
           if (instance !== null) this.lastPanelInstance = instance;
+          if (seen) await this.publish();
           return;
         }
         case MSG.contentToService.AbortDownload:
@@ -1170,9 +878,6 @@ export class MediaDownloaderService {
           await this.publish();
           return;
         }
-        case MSG.contentToService.MutSettings:
-          await this.mutateSettings(data);
-          return;
         case MSG.contentToService.RmNotification: {
           const payload = data as { notification_id: string };
           this.session.notifications.delete(payload.notification_id);
@@ -1196,30 +901,6 @@ export class MediaDownloaderService {
             msg: { name: MSG.serviceToContent.OnNoPreview, data: { media_hash: payload.media_hash } },
             channel: Channel.FromServiceToContent,
           });
-          return;
-        }
-        case MSG.contentToService.UpdateSmartnaming:
-          this.settings.smartnaming.source = (data as string | null) ?? null;
-          this.settings.smartnaming.compiled = loadSmartnaming(this.settings.smartnaming.source);
-          await this.persistSettings();
-          return;
-        case MSG.contentToService.TosAccepted:
-          this.settings.agreed_with_tos = true;
-          await this.persistSettings();
-          return;
-        case MSG.contentToService.SetDefaultAction: {
-          const payload = data as { hostname?: unknown; action?: unknown } | null;
-          if (payload === null || typeof payload !== "object") return;
-          const result = applySetDefaultAction(this.settings, payload as never);
-          if (!result.changed) return;
-          this.settings = result.state;
-          for (const entry of this.session.discovered.values()) {
-            if (entry.meta !== undefined) {
-              entry.meta.default_action = effectiveDefaultAction(this.settings, entry.meta.url);
-            }
-          }
-          await this.persistSettings();
-          await this.publish();
           return;
         }
         case MSG.contentToService.DismissBanner:
@@ -1269,28 +950,6 @@ export class MediaDownloaderService {
           }
           await this.publish();
           return;
-        case MSG.contentToService.RmCustomStrings:
-          this.settings.custom_strings = { addon: new Map(), web: new Map() };
-          await this.persistSettings();
-          return;
-        case MSG.contentToService.UpdateCustomWebString:
-        case MSG.contentToService.UpdateCustomAddonString: {
-          const payload = data as { key?: unknown; value?: unknown } | null;
-          if (typeof payload?.key !== "string" || typeof payload.value !== "string") return;
-          const map = name === MSG.contentToService.UpdateCustomWebString
-            ? this.settings.custom_strings.web
-            : this.settings.custom_strings.addon;
-          map.set(payload.key, payload.value);
-          await this.persistSettings();
-          return;
-        }
-        case MSG.contentToService.Redock: {
-          const mode = (data as { mode?: unknown } | null)?.mode;
-          if (mode !== "popup" && mode !== "sidebar" && mode !== "window") return;
-          this.settings.dockmode = mode;
-          await this.persistSettings();
-          return;
-        }
         default:
           return;
       }
@@ -1304,13 +963,18 @@ export class MediaDownloaderService {
           if (media.frame_id === undefined && senderFrameId !== undefined && senderFrameId !== 0) {
             media.frame_id = senderFrameId;
           }
+          if (this.engine.absorbRedirectedHint(media, senderTabId) !== undefined) {
+            this.refreshTab(senderTabId);
+            await this.publish();
+            return;
+          }
           const existingHint = this.findByManifestUrl(senderTabId, media);
           const alreadyKnown = this.engine.mediaForTab(senderTabId).has(media.hash) || existingHint !== undefined;
           if (alreadyKnown) {
             // Same media identity, fresh signed URL (YouTube rotates them): keep one panel row.
             // The network sniffer may have registered the URL first without enrichment; try the
             // same observed/same-origin gate as the sniffer path before fetching the manifest.
-            this.rememberPreview(senderTabId, media);
+            this.previews.remember(senderTabId, media);
             const existing =
               existingHint ?? this.engine.mediaForTab(senderTabId).get(media.hash);
             this.engine.refreshExternal({ ...media, hash: existing?.hash ?? media.hash }, senderTabId);
@@ -1321,7 +985,7 @@ export class MediaDownloaderService {
             return;
           }
           debugInfo("adapter hint", media.type, mediaUrl(media), "tab", senderTabId);
-            this.rememberPreview(senderTabId, media);
+            this.previews.remember(senderTabId, media);
             const inserted = this.engine.insertExternal(media, senderTabId);
             if (inserted) {
               this.normaliseDetectedUrls(inserted);
@@ -1366,7 +1030,7 @@ export class MediaDownloaderService {
         ? focusedMedia
         : focusedMedia.map((item) => {
             if (item.preview_url !== undefined) return item;
-            const preview = this.previewForItem(tabId, item);
+            const preview = this.previews.previewFor(tabId, item);
             if (preview === undefined) return item;
             try {
               return { ...item, preview_url: new URL(preview) };
@@ -1380,16 +1044,29 @@ export class MediaDownloaderService {
       media: withPreview,
       downloading: this.session.downloading,
       notifications: this.session.notifications,
+      settings: this.settings,
     });
   }
 
-  private async mutateSettings(raw: unknown): Promise<void> {
-    const mutation = decodeMaybe(raw) as Parameters<typeof applySettingsMutation>[1];
-    const result = applySettingsMutation(this.settings, mutation);
-    if (!result.changed) return;
-    this.settings = result.state;
+  /** Adopt changed settings and everything that was derived from the old ones. */
+  private async settingsChanged(next: PersistentSettings): Promise<void> {
+    const previous = this.settings;
+    this.settings = next;
     pruneDownloadHistory(this.settings, this.now());
     this.applyQueueCapacities();
+    // The naming rule and target folder of a page are resolved once, when its media is found.
+    const renamed =
+      next.download_directory !== previous.download_directory ||
+      next.smartnaming.source !== previous.smartnaming.source;
+    await Promise.all(
+      [...this.session.discovered].map(async ([tabId, entry]) => {
+        if (entry.meta === undefined) return;
+        entry.meta.default_action = effectiveDefaultAction(next, entry.meta.url);
+        if (!renamed) return;
+        const meta = await collectTabMeta(this.gateway, next, tabId).catch(() => undefined);
+        if (meta !== undefined) entry.meta = meta;
+      }),
+    );
     await this.persistSettings();
     await this.publish();
   }
@@ -1465,8 +1142,26 @@ export class MediaDownloaderService {
       await this.publish();
       return;
     }
+    if (media.encryption !== undefined && selection.requestedSource !== "hls") {
+      this.addNotification({
+        type: "download_error",
+        timestamp: this.now(),
+        details: encryptedMediaMessage(media.encryption),
+        media_type: media.type,
+      });
+      await this.publish();
+      return;
+    }
     let downloadMedia = media;
+    let preferredEntry = selection.preferredEntry;
+    let preferredQuality = this.settings.preferred_quality ?? undefined;
     if (selection.requestedSource === "hls" && media.hls_url !== undefined) {
+      // The quality menu lists the direct renditions. Carry the chosen height over, because the
+      // HLS playlist has its own list that is only known once the worker has read it.
+      if (preferredEntry !== undefined) {
+        preferredQuality = media.playlist?.[preferredEntry]?.quality.size?.height ?? preferredQuality;
+        preferredEntry = undefined;
+      }
       const { playlist: _playlist, extension: _extension, libav_demuxer: _libav, ...rest } = media;
       downloadMedia = {
         ...rest,
@@ -1488,10 +1183,8 @@ export class MediaDownloaderService {
       subtitleLanguages: this.settings.subtitle_languages,
       youtubeThrottle: this.settings.youtube_throttle,
       downloadIdFactory: this.downloadIdFactory,
-      ...(this.settings.preferred_quality !== null
-        ? { preferredQuality: this.settings.preferred_quality }
-        : {}),
-      ...(selection.preferredEntry !== undefined ? { preferredEntry: selection.preferredEntry } : {}),
+      ...(preferredQuality !== undefined ? { preferredQuality } : {}),
+      ...(preferredEntry !== undefined ? { preferredEntry } : {}),
     });
     if (isErr(built)) {
       this.addNotification({ type: "download_error", timestamp: this.now(), details: built.error });
@@ -1544,12 +1237,9 @@ export class MediaDownloaderService {
       this.userCancelled.add(downloadId);
       console.info("[media-downloader] download cancelled by the user", downloadId);
       // The page may currently be feeding the relay; close it so its next chunk is rejected.
-      this.stopRelay(downloadId);
+      this.relay.stop(downloadId);
       // A save already handed to the browser is stopped at the browser level.
-      const browserId = this.activeBrowserSaveIds.get(downloadId);
-      if (browserId !== undefined) {
-        void this.gateway.downloads.cancel(browserId).catch(() => undefined);
-      }
+      this.saver.cancel(downloadId);
     }
     // A transfer the service drives itself (bounded ranges) has no worker entry to abort.
     this.transferAborts.get(downloadId)?.abort();
@@ -1557,37 +1247,30 @@ export class MediaDownloaderService {
     void this.publish();
   }
 
-  /** Close every page relay feeding this download; the producer is rejected on its next chunk. */
-  private stopRelay(downloadId: string): void {
-    for (const [requestId, entry] of [...this.relayRequests]) {
-      if (entry.downloadId !== downloadId) continue;
-      this.relayRequests.delete(requestId);
-      this.worker.abortRelay(downloadId);
-    }
-  }
-
-  /** Release or restore matching page playback around a coordinated direct retry. */
+  /**
+   * Release or restore matching page playback around a coordinated direct retry. Only the tab that
+   * reported the media is asked: it is the one playing it, and other tabs have no business
+   * learning what is being downloaded.
+   */
   private async coordinateDirectPlayback(
     plan: DownloadPlan,
+    tabId: number | undefined,
     action: "release" | "restore",
   ): Promise<number> {
     if (
-      plan.strategy !== "http_audio_video_one_source" &&
-      plan.strategy !== "http_audio_video_one_source_jsfetch"
+      tabId === undefined ||
+      (plan.strategy !== "http_audio_video_one_source" &&
+        plan.strategy !== "http_audio_video_one_source_jsfetch")
     ) {
       return 0;
     }
     const operation = action === "release" ? releaseMatchingMedia : restoreMatchingMedia;
-    const tabs = await this.gateway.tabs.query({}).catch(() => []);
-    let affected = 0;
-    await Promise.all(
-      tabs.map(async (tab) => {
-        if (tab.id === undefined || tab.id < 0) return;
-        const count = await this.gateway.scripting
-          .executeInTab(tab.id, operation, [plan.url.href], { world: "MAIN" })
-          .catch(() => 0);
-        if (typeof count === "number" && Number.isFinite(count)) affected += count;
-      }),
+    const counts = await this.gateway.scripting
+      .executeInAllFrames(tabId, operation, [plan.url.href])
+      .catch(() => []);
+    const affected = counts.reduce<number>(
+      (sum, count) => sum + (typeof count === "number" && Number.isFinite(count) ? count : 0),
+      0,
     );
     console.info(
       `[media-downloader] playback coordination ${action}d ${affected} matching media element(s)`,
@@ -1610,12 +1293,12 @@ export class MediaDownloaderService {
 
     // A direct 429 can mean that page playback already holds the server's sole connection.
     // Retry once only after an actual matching element has been unloaded; never add blind retries.
-    const released = await this.coordinateDirectPlayback(plan, "release");
+    const released = await this.coordinateDirectPlayback(plan, meta.tab_id, "release");
     if (released === 0) return first;
     try {
       return await this.executeDownloadAttempt(plan, media, meta, signal);
     } finally {
-      await this.coordinateDirectPlayback(plan, "restore");
+      await this.coordinateDirectPlayback(plan, meta.tab_id, "restore");
     }
   }
 
@@ -1691,7 +1374,7 @@ export class MediaDownloaderService {
         isRangeBoundCdn(plan.url)
       ) {
         const ranged = await Promise.race([
-          this.rangedDownloadThroughWorker(plan, signal),
+          this.relay.fetchInRanges(plan, signal),
           startDeadline(),
         ]);
         if (isErr(ranged)) {
@@ -1706,7 +1389,7 @@ export class MediaDownloaderService {
         ]);
       }
     } catch (error) {
-      failure = extractWorkerError(error);
+      failure = workerErrorMessage(error);
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
       this.transferTouches.delete(plan.download_id);
@@ -1739,7 +1422,7 @@ export class MediaDownloaderService {
         (plan.is_youtube || /http (401|403|416)/u.test(failure));
       if (retryThroughPage) {
         console.info("[media-downloader] relaying transfer through the page context", failure);
-        const relayed = await this.relayDownload(plan, meta.tab_id as number, media.frame_id ?? 0);
+        const relayed = await this.relay.fetchInPage(plan, meta.tab_id as number, media.frame_id ?? 0);
         if (isErr(relayed)) {
           // A cancel tears the relay down with an error; it is still the user's abort.
           if (this.userCancelled.has(plan.download_id)) return abortedOutcome();
@@ -1766,7 +1449,7 @@ export class MediaDownloaderService {
     if (outcome === undefined) return { tag: "Err", error: "transfer produced no outcome" };
     if (outcome.aborted_no_partial) return { tag: "Ok", value: outcome };
     if (!outcome.internal_bloburl) return { tag: "Err", error: "No blob provided" };
-    const saved = await this.saveOutcome(plan, outcome);
+    const saved = await this.saver.save(plan, outcome, () => this.userCancelled.has(plan.download_id));
     if (outcome.internal_filename !== undefined) {
       const root = await this.opfsRoot().catch(() => undefined);
       if (root) await removeStagedFile(root, outcome.internal_filename).catch(() => undefined);
@@ -1779,352 +1462,6 @@ export class MediaDownloaderService {
     return { tag: "Ok", value: { ...outcome, ...saved.value } };
   }
 
-  /**
-   * Ask the content script to fetch the media in the page context and stream it to the worker.
-   * Used when the CDN rejects extension-initiated requests (live YouTube 403).
-   */
-  private async relayDownload(
-    plan: DownloadPlan,
-    tabId: number,
-    frameId: number,
-  ): Promise<Result<TransferOutcome, string>> {
-    if (!isPageRelayEligible(plan)) {
-      return { tag: "Err", error: "page relay supports only single-source progressive downloads" };
-    }
-    const requestId = crypto.randomUUID();
-    this.relayRequests.set(requestId, {
-      downloadId: plan.download_id,
-      tabId,
-      frameId,
-    });
-    let completion: Promise<TransferOutcome>;
-    try {
-      completion = (
-        await this.openWorkerRelay(plan, (progress) =>
-          this.onProgress(plan.download_id, progress),
-        )
-      ).completion;
-    } catch (error) {
-      this.relayRequests.delete(requestId);
-      return { tag: "Err", error: extractWorkerError(error) };
-    }
-    completion.catch(() => undefined);
-    const timer = setTimeout(() => {
-      console.warn("[media-downloader] page relay timed out");
-      this.relayRequests.delete(requestId);
-      this.worker.cancel(plan.download_id);
-      this.worker.abortRelay(plan.download_id);
-    }, 30 * 60 * 1000);
-    try {
-      await this.gateway.runtime.sendToTab(
-        tabId,
-        {
-          msg: {
-            name: RELAY_MESSAGES.MediaStreamRequest,
-            data: { request_id: requestId, url: plan.url.href },
-          },
-          channel: Channel.FromServiceToInjected,
-        },
-        { frameId },
-      );
-      const outcome = await completion;
-      return { tag: "Ok", value: outcome };
-    } catch (error) {
-      this.worker.cancel(plan.download_id);
-      this.worker.abortRelay(plan.download_id);
-      return { tag: "Err", error: extractWorkerError(error) };
-    } finally {
-      clearTimeout(timer);
-      this.relayRequests.delete(requestId);
-    }
-  }
-
-  /** Fetch a manifest in the originating page context when the offscreen worker is rejected. */
-  private async fetchTextViaPage(downloadId: string, href: string): Promise<string | undefined> {
-    const entry = this.session.downloading.get(downloadId);
-    if (entry === undefined || entry.meta.tab_id === undefined) {
-      console.warn("[media-downloader] page-context manifest fetch has no live tab");
-      return undefined;
-    }
-    let url: URL;
-    try {
-      url = new URL(href);
-    } catch {
-      return undefined;
-    }
-    const captureOrigin =
-      entry.download_args.headers_origin !== undefined && entry.download_args.headers_origin !== ""
-        ? entry.download_args.headers_origin
-        : entry.download_args.url.origin;
-    if (!isSafeManifestChildUrl(url, captureOrigin)) {
-      console.warn("[media-downloader] page-context manifest fetch refused an unsafe URL");
-      return undefined;
-    }
-    const response = await this.askPageFrame(entry, {
-      msg: {
-        name: RELAY_MESSAGES.MediaPlaylistRequest,
-        data: { request_id: crypto.randomUUID(), url: url.href },
-      },
-      channel: Channel.FromServiceToInjected,
-    });
-    if (
-      response !== null &&
-      typeof response === "object" &&
-      (response as { ok?: unknown }).ok === true &&
-      typeof (response as { text?: unknown }).text === "string"
-    ) {
-      return (response as { text: string }).text;
-    }
-    if (
-      response !== null &&
-      typeof response === "object" &&
-      typeof (response as { error?: unknown }).error === "string"
-    ) {
-      console.warn(
-        "[media-downloader] page-context manifest fetch failed:",
-        (response as { error: string }).error,
-      );
-    } else {
-      console.warn("[media-downloader] page-context manifest fetch got no response from the page frame");
-    }
-    return undefined;
-  }
-
-  /** Fetch a media segment in the originating page context when the worker is rejected. */
-  private async fetchBytesViaPage(downloadId: string, href: string): Promise<string | undefined> {
-    const entry = this.session.downloading.get(downloadId);
-    if (entry === undefined || entry.meta.tab_id === undefined) return undefined;
-    let url: URL;
-    try {
-      url = new URL(href);
-    } catch {
-      return undefined;
-    }
-    const captureOrigin =
-      entry.download_args.headers_origin !== undefined && entry.download_args.headers_origin !== ""
-        ? entry.download_args.headers_origin
-        : entry.download_args.url.origin;
-    if (!isSafeManifestChildUrl(url, captureOrigin)) return undefined;
-    // The page carries the cookie and referer context that the worker lacks, but a credentialed
-    // fetch cannot read a wildcard-CORS media response. Allow only this URL to be read back by its
-    // originating page for the duration of the request.
-    const pageOrigin = entry.media.initiator?.origin ?? entry.meta.url?.origin;
-    let corsRuleId =
-      pageOrigin !== undefined && /^https?:\/\//u.test(pageOrigin)
-        ? Math.ceil(Math.random() * 1e8)
-        : undefined;
-    if (corsRuleId !== undefined && pageOrigin !== undefined) {
-      try {
-        await this.gateway.network.updateSessionRules({
-          addRules: [
-            buildCorsResponseRule({ id: corsRuleId, exactUrl: url.href, origin: pageOrigin }),
-          ],
-        });
-      } catch (error) {
-        corsRuleId = undefined;
-        console.warn("[media-downloader] page-context CORS rule failed:", error);
-      }
-    }
-    let response: unknown;
-    try {
-      response = await this.askPageFrame(entry, {
-        msg: {
-          name: RELAY_MESSAGES.MediaBytesRequest,
-          data: { url: url.href },
-        },
-        channel: Channel.FromServiceToInjected,
-      });
-    } finally {
-      if (corsRuleId !== undefined) {
-        await this.gateway.network
-          .updateSessionRules({ removeRuleIds: [corsRuleId] })
-          .catch(() => undefined);
-      }
-    }
-    if (
-      response !== null &&
-      typeof response === "object" &&
-      (response as { ok?: unknown }).ok === true &&
-      typeof (response as { base64?: unknown }).base64 === "string"
-    ) {
-      return (response as { base64: string }).base64;
-    }
-    if (
-      response !== null &&
-      typeof response === "object" &&
-      typeof (response as { error?: unknown }).error === "string"
-    ) {
-      console.warn(
-        "[media-downloader] page-context segment fetch failed:",
-        (response as { error: string }).error,
-      );
-    }
-    return undefined;
-  }
-
-  /** Ask the page frame for a resource, replacing a pre-update content script if needed. */
-  private async askPageFrame(entry: DownloadingEntry, envelope: Envelope): Promise<unknown> {
-    if (entry.meta.tab_id === undefined) return undefined;
-    const tabId = entry.meta.tab_id;
-    const frameId = entry.media.frame_id ?? 0;
-    try {
-      const response = await this.gateway.runtime.sendToTab(tabId, envelope, { frameId });
-      if (response !== undefined) return response;
-    } catch {
-      // No bridge in the frame yet; install one and retry below.
-    }
-    try {
-      await this.gateway.scripting.executeInTab(
-        tabId,
-        () => {
-          const scope = globalThis as {
-            __mediaDownloaderContentBridgeInstalled?: boolean;
-            __mediaDownloaderBridgePing?: () => boolean;
-          };
-          delete scope.__mediaDownloaderContentBridgeInstalled;
-          delete scope.__mediaDownloaderBridgePing;
-        },
-        [],
-        { world: "ISOLATED", frameIds: [frameId] },
-      );
-      await this.gateway.scripting.executeFilesInTab(tabId, ["content-script.js"], { frameIds: [frameId] });
-    } catch {
-      return undefined;
-    }
-    try {
-      return await this.gateway.runtime.sendToTab(tabId, envelope, { frameId });
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
-   * Download a signed googlevideo URL with bounded range requests **from the service worker** and
-   * stream the bytes into the download worker for staging.
-   *
-   * Live E2E: the same URL returns 206 from the service worker / extension pages / page context,
-   * but 403 when fetched by the offscreen worker for the real plan. The CDN accepts the
-   * service-worker request, and the worker is only needed for OPFS staging, so fetch here and
-   * reuse the existing relay protocol.
-   *
-   * The loop honours the download's abort signal: a cancel stops before the next request, the
-   * in-flight one is aborted through `fetchBytes`, and the worker relay is aborted so its staging
-   * file is removed immediately instead of after the whole object has been fetched.
-   */
-  private async rangedDownloadThroughWorker(
-    plan: DownloadPlan,
-    signal: AbortSignal,
-  ): Promise<Result<TransferOutcome, string>> {
-    let completion: Promise<TransferOutcome>;
-    try {
-      completion = (await this.openWorkerRelay(plan)).completion;
-    } catch (error) {
-      return { tag: "Err", error: extractWorkerError(error) };
-    }
-    completion.catch(() => undefined);
-    const chunkSize = 2 * 1024 * 1024;
-    const total = declaredSize(plan.url);
-    const captureOrigin =
-      plan.headers_origin !== undefined && plan.headers_origin !== ""
-        ? plan.headers_origin
-        : plan.url.origin;
-    const scopedHeaders = scopedHeadersFor(plan.url.href, captureOrigin, headersForPlan(plan.headers));
-    let offset = 0;
-    let finished = false;
-    try {
-      for (let attempt = 0; attempt < 20000; attempt += 1) {
-        if (signal.aborted) return { tag: "Err", error: "user_abort" };
-        if (total !== undefined && offset >= total) break;
-        const end = offset + chunkSize - 1;
-        const fetched = await fetchBytes(
-          this.fetchImpl,
-          plan.url.href,
-          { headers: scopedHeaders, range: `bytes=${offset}-${end}` },
-          // A later chunk can never legitimately exceed the requested range, so cap what is read
-          // into memory before the integrity check can reject it.
-          { signal, redirect: "error", ...(offset > 0 ? { maxBytes: chunkSize } : {}) },
-        );
-        if (fetched.tag === "Err") {
-          // An abort is the user cancelling, not a CDN failure; report it structurally so the
-          // caller does not retry it through the page relay.
-          if (fetched.error.kind === "aborted" || signal.aborted) {
-            return { tag: "Err", error: "user_abort" };
-          }
-          const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
-          return {
-            tag: "Err",
-            error: `${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"} range=${offset}-${end} headers=[${[...scopedHeaders.keys()].join(",")}] (${plan.url.href})`,
-          };
-        }
-        const bytes = fetched.value.bytes;
-        if (bytes.byteLength === 0) break;
-        // Do not hand the worker another chunk once the cancel landed mid-fetch.
-        if (signal.aborted) return { tag: "Err", error: "user_abort" };
-        // A repeated or misaddressed body would be staged into a corrupt file and reported as a
-        // finished download, so reject it before it reaches the relay.
-        const verdict = checkRangeResponse({
-          requestedOffset: offset,
-          requestedLength: chunkSize,
-          status: fetched.value.status,
-          bodyLength: bytes.byteLength,
-          contentRange: fetched.value.headers?.get("content-range") ?? null,
-          ...(total === undefined ? {} : { declaredTotal: total }),
-        });
-        if (verdict.tag === "Err") {
-          return { tag: "Err", error: `range response rejected: ${verdict.reason}` };
-        }
-        this.worker.sendRelayChunk(plan.download_id, bytes, total);
-        offset += bytes.byteLength;
-        if (total !== undefined) {
-          // The panel renders 0..100; keep the last chunk at 99 so it cannot claim completion
-          // before the file is saved (core/progress.ts documents the unit).
-          const percent = percentFromBytes(offset, total, IN_PROGRESS_PERCENT_MAX);
-          this.onProgress(plan.download_id, {
-            status: "downloading",
-            fetched_bytes_count: offset,
-            ...(percent !== undefined ? { percent: { is_known: true, value: percent } } : {}),
-          });
-        }
-        if (verdict.kind === "whole-object") break;
-        if (bytes.byteLength < chunkSize) break;
-      }
-      if (signal.aborted) return { tag: "Err", error: "user_abort" };
-      // Never report success for fewer bytes than the URL advertised: a lying/shrunken object
-      // would otherwise be saved as a silently truncated file.
-      if (total !== undefined && offset < total) {
-        return { tag: "Err", error: `ranged transfer ended early: ${offset} of ${total} bytes` };
-      }
-      this.worker.endRelay(plan.download_id);
-      finished = true;
-      const outcome = await completion;
-      return { tag: "Ok", value: outcome };
-    } catch (error) {
-      return { tag: "Err", error: extractWorkerError(error) };
-    } finally {
-      if (!finished) {
-        this.worker.cancel(plan.download_id);
-        this.worker.abortRelay(plan.download_id);
-      }
-    }
-  }
-
-  /** Start a worker relay only after the worker exists and has received relay_start. */
-  private async openWorkerRelay(
-    plan: DownloadPlan,
-    onProgress?: (progress: DownloadProgress) => void,
-  ): Promise<{ completion: Promise<TransferOutcome> }> {
-    const worker = this.worker as WorkerClient & {
-      openStreamDownload?: (
-        plan: DownloadPlan,
-        onProgress?: (progress: DownloadProgress) => void,
-      ) => Promise<{ completion: Promise<TransferOutcome> }>;
-    };
-    if (typeof worker.openStreamDownload === "function") {
-      return worker.openStreamDownload(plan, onProgress);
-    }
-    return { completion: this.worker.streamDownload(plan, onProgress) };
-  }
-
   /** Remember a URL the browser actually requested in a tab (bounded, per-tab). */
   private rememberObservedRequest(tabId: number, url: URL): void {
     if (tabId < 0 || url.href.length > MAX_CAPTURED_URL_LENGTH) return;
@@ -2135,101 +1472,6 @@ export class MediaDownloaderService {
     }
     if (seen.size >= 1000) return;
     seen.add(observedRequestKey(url));
-  }
-
-  private async saveOutcome(
-    plan: DownloadPlan,
-    outcome: TransferOutcome,
-  ): Promise<Result<{ path: string; browser_download_id: number }, EndingReason>> {
-    // The worker may have produced a different container than planned (e.g. raw MPEG-TS when no
-    // remuxer is available). Save under the extension actually produced.
-    const filenamePlan: DownloadPlan =
-      outcome.output_extension !== undefined ? { ...plan, extension: outcome.output_extension } : plan;
-    const request = buildDownloadRequest({ blobUrl: outcome.internal_bloburl as string, plan: filenamePlan });
-    this.pendingDownloadNames.addUrl(request.url, request.filename);
-    console.info("[media-downloader] requested download extension", request.filename.slice(request.filename.lastIndexOf(".") + 1));
-    let downloadId: number;
-    try {
-      downloadId = await this.gateway.downloads.download(request);
-    } catch (error) {
-      this.pendingDownloadNames.discardUrl(request.url);
-      return { tag: "Err", error: otherFailureReason(String(error)) };
-    }
-    this.pendingDownloadNames.addId(downloadId, request.filename, request.url);
-    // Registered while the save runs so the panel's Cancel can reach the browser-level copy.
-    this.activeBrowserSaveIds.set(plan.download_id, downloadId);
-    if (this.userCancelled.has(plan.download_id)) {
-      // Cancel landed between the download call and id registration: stop the browser copy now.
-      await this.gateway.downloads.cancel(downloadId).catch(() => undefined);
-    }
-    const terminal = await this.waitForDownload(downloadId);
-    this.activeBrowserSaveIds.delete(plan.download_id);
-    const mapped = mapDownloadTerminalState(terminal);
-    if (isErr(mapped)) return { tag: "Err", error: mapped.error };
-    return {
-      tag: "Ok",
-      value: { path: mapped.value.path, browser_download_id: downloadId },
-    };
-  }
-
-  private waitForDownload(downloadId: number): Promise<DownloadTerminalState> {
-    return new Promise<DownloadTerminalState>((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (state: DownloadTerminalState): void => {
-        if (settled) return;
-        settled = true;
-        detach();
-        if (timer !== undefined) clearTimeout(timer);
-        resolve(state);
-      };
-      /** Settle only on a settled snapshot; a healthy copy keeps waiting . */
-      const settleWith = (item: DownloadItem | undefined, interruptReason?: string): void => {
-        if (item !== undefined && isSettledDownload(item)) finish(toTerminalState(item, interruptReason));
-      };
-      /** Search confirms the terminal transition the browser announced. */
-      const detach = this.gateway.downloads.onChanged((delta) => {
-        if (delta.id !== downloadId) return;
-        if (delta.state?.current !== "complete" && delta.state?.current !== "interrupted") return;
-        const interruptReason = delta.error?.current;
-        void this.gateway.downloads
-          .search({ id: downloadId })
-          .then((items) => settleWith(items[0], interruptReason))
-          .catch(() => undefined); // a lost confirming snapshot is not a state; the re-check decides
-      });
-      /**
-       * The browser owns the save's duration: a still-running item may sit `in_progress` (paused,
-       * slow copy, kept dialog) and must keep waiting, not fail. The re-check is liveness
-       * insurance only — it settles when the item terminally settles, reports an item the user
-       * removed, and re-arms on anything transient.
-       */
-      const recheck = (): void => {
-        void this.gateway.downloads
-          .search({ id: downloadId })
-          .then((items) => {
-            if (settled) return;
-            const item = items[0];
-            if (item === undefined) {
-              finish(toTerminalState(undefined)); // removed from the download manager
-              return;
-            }
-            if (!isSettledDownload(item)) {
-              timer = setTimeout(recheck, SAVE_RECHECK_MS);
-              return;
-            }
-            finish(toTerminalState(item));
-          })
-          .catch(() => {
-            if (settled) return;
-            timer = setTimeout(recheck, SAVE_RECHECK_MS); // a transient API failure is not a state
-          });
-      };
-      timer = setTimeout(recheck, SAVE_RECHECK_MS);
-      void this.gateway.downloads
-        .search({ id: downloadId })
-        .then((items) => settleWith(items[0]))
-        .catch(() => undefined); // a failed initial probe is not a state; the re-check decides
-    });
   }
 
   private onProgress(downloadId: string, progress: DownloadProgress): void {
@@ -2286,11 +1528,8 @@ export class MediaDownloaderService {
     // The panel's notification list and status bar are the persistent record of the download's
     // outcome: the desktop toast exists only when it is enabled and only at this moment, so the
     // success must be recorded here the same way failures are.
-    this.addNotification({
-      type: "download_success",
-      timestamp: this.now(),
-      message: composeFilename(plan),
-    });
+    const report = reportFinished(plan, outcome.value);
+    this.addNotification({ ...report.notification, timestamp: this.now() });
     const desktopNotification = meta.incognito
       ? this.settings.show_desktop_notifications_private
       : this.settings.show_desktop_notifications;
@@ -2298,8 +1537,11 @@ export class MediaDownloaderService {
       await this.gateway.notifications
         .create(plan.download_id, {
           type: "basic",
-          title: "Download complete",
-          message: outcome.value.path ?? composeFilename(plan),
+          title: report.title,
+          message:
+            outcome.value.incomplete === undefined
+              ? (outcome.value.path ?? report.notification.message ?? "")
+              : (report.notification.message ?? ""),
           iconUrl: this.gateway.runtime.getUrl("/bitmaps/icon-128.png"),
         })
         .catch(() => undefined);
@@ -2319,7 +1561,8 @@ export class MediaDownloaderService {
     if (this.session.transient_history.length > 99) {
       this.session.transient_history.splice(0, this.session.transient_history.length - 99);
     }
-    if (this.settings.history_days > 0) {
+    // Private windows leave no trace on disk.
+    if (this.settings.history_days > 0 && !meta.incognito) {
       this.settings.downloaded.set(record.downloaded_id, record as never);
     }
     pruneDownloadHistory(this.settings, this.now());
@@ -2329,18 +1572,47 @@ export class MediaDownloaderService {
     await this.publish();
   }
 
+  /**
+   * Record an event for the panel and the badge. A repeat replaces its older twin instead of being
+   * dropped: the status bar shows the newest record, so a download that failed the same way twice
+   * used to leave whatever had finished in between ("Download complete") on display.
+   */
   private addNotification(record: NotificationRecord): void {
-    for (const existing of this.session.notifications.values()) {
+    const { notifications } = this.session;
+    for (const [id, existing] of notifications) {
       if (
         existing.type === record.type &&
         existing.details === record.details &&
         existing.message === record.message
       ) {
-        return;
+        notifications.delete(id);
       }
     }
-    const id = `notification_${crypto.randomUUID()}`;
-    this.session.notifications.set(id, record);
+    notifications.set(`notification_${crypto.randomUUID()}`, record);
+    for (const id of [...notifications.keys()].slice(0, -MAX_NOTIFICATIONS)) notifications.delete(id);
+  }
+
+  /**
+   * A panel is showing the current records: they no longer count as news on the badge, and what an
+   * already closed panel has shown is done with. True when anything changed.
+   */
+  private noteNotificationsSeen(instance: string): boolean {
+    const now = this.now();
+    this.panelPolls.set(instance, now);
+    for (const [panel, at] of this.panelPolls) if (now - at > PANEL_ALIVE_MS) this.panelPolls.delete(panel);
+    let changed = false;
+    for (const [id, record] of this.session.notifications) {
+      if (record.seen_by === undefined) {
+        record.seen_by = instance;
+        changed = true;
+      } else if (!this.panelPolls.has(record.seen_by)) {
+        this.session.notifications.delete(id);
+        changed = true;
+      } else {
+        record.seen_by = instance; // on display here as well; it now lives as long as this panel
+      }
+    }
+    return changed;
   }
 
   /**
@@ -2384,50 +1656,6 @@ export class MediaDownloaderService {
     });
   }
 
-  /**
-   * Project the menu (a pure function of the active tab's discovered media) onto the browser.
-   * It is re-derived from every structural publish instead of being built once at boot, when the
-   * in-memory registry is necessarily still empty. Rebuilds are signature-gated and serialised so
-   * concurrent publishes cannot interleave `removeAll`/`create` calls.
-   */
-  private async refreshContextMenu(): Promise<void> {
-    if (contextMenuSignature(this.contextMenuItems()) === this.appliedContextMenu) return;
-    this.contextMenuTail = this.contextMenuTail
-      .then(() => this.applyContextMenu())
-      .catch((error: unknown) => {
-        // Menu APIs must never break state publishing; the next publish retries.
-        console.warn("[media-downloader] context menu refresh failed", error);
-      });
-    await this.contextMenuTail;
-  }
-
-  /** Apply the latest projection; re-reads state so a burst of publishes collapses to the newest. */
-  private async applyContextMenu(): Promise<void> {
-    const items = this.contextMenuItems();
-    const signature = contextMenuSignature(items);
-    if (signature === this.appliedContextMenu) return;
-    await this.gateway.contextMenus.removeAll().catch(() => undefined);
-    for (const item of items) this.gateway.contextMenus.create(item as unknown as Record<string, unknown>);
-    this.appliedContextMenu = signature;
-  }
-}
-
-function toTerminalState(
-  item: (DownloadItem & { state: "complete" | "interrupted" }) | undefined,
-  interruptReason?: string,
-): DownloadTerminalState {
-  if (!item) return { state: "interrupted" };
-  return {
-    state: item.state,
-    ...(item.filename !== undefined ? { filename: item.filename } : {}),
-    ...(item.error !== undefined ? { error: item.error } : {}),
-    ...(interruptReason !== undefined ? { interruptReason } : {}),
-  };
-}
-
-/** `in_progress` is movement, not settlement: waiters re-check instead of failing . */
-function isSettledDownload(item: DownloadItem): item is DownloadItem & { state: "complete" | "interrupted" } {
-  return item.state !== "in_progress";
 }
 
 /** Parse a browser-supplied URL; malformed strings are simply not remembered. */
@@ -2445,128 +1673,17 @@ function panelInstanceOf(data: unknown): string | null {
   const instance = (data as { instance?: unknown }).instance;
   return typeof instance === "string" && instance.length > 0 ? instance : null;
 }
-/** Relay messages are answered per message: the producer stops when the verdict is not accepted. */
-const RELAY_STREAM_MESSAGES: ReadonlySet<string> = new Set([
-  RELAY_MESSAGES.MediaStreamChunk,
-  RELAY_MESSAGES.MediaStreamEnd,
-  RELAY_MESSAGES.MediaStreamError,
-]);
+/** Records kept for the panel; it shows the newest one. */
+const MAX_NOTIFICATIONS = 50;
 
-const isRelayStreamMessage = (name: string | undefined): boolean =>
-  name !== undefined && RELAY_STREAM_MESSAGES.has(name);
+/** Panels poll every 2 s; one that has been silent this long is closed. */
+const PANEL_ALIVE_MS = 6_000;
 
 /** Overall transfer deadline (direct + relay staging). */
 const TRANSFER_DEADLINE_MS = 30 * 60 * 1000;
 
-/**
- * Liveness re-check for the save wait, not a deadline: a still-running browser download keeps
- * waiting forever; the ticks only catch removed items and SW-event loss.
- */
-const SAVE_RECHECK_MS = 30 * 60 * 1000;
-
-/** Compare badge colours by value: notification red arrives as a fresh array every publish. */
-function badgeBackgroundKey(color: BadgeBackgroundColor | undefined): string | undefined {
-  if (color === undefined) return undefined;
-  return Array.isArray(color) ? color.join(",") : color;
-}
-
-/** Drop every credential-bearing header before a session copy is written to storage. */
-function redactHeaders(headers: Headers): Headers {
-  const redacted = new Headers();
-  for (const [name, value] of headers) {
-    if (!isCredentialHeader(name)) redacted.set(name, value);
-  }
-  return redacted;
-}
-
-export interface ReconciledSession {
-  session: SessionState;
-  /** Downloads that belonged to the previous worker lifetime and cannot be resumed. */
-  interrupted: DownloadingEntry[];
-}
-
-/**
- * A stored session was written by a service-worker lifetime that no longer exists. Its
- * `downloading` rows describe work this worker cannot own: the queue task and the worker
- * correlation that drove them died with that lifetime. Detach them so they are reported as
- * interrupted instead of being shown as active transfers.
- */
-export function reconcileRestoredSession(session: SessionState): ReconciledSession {
-  if (session.downloading.size === 0) return { session, interrupted: [] };
-  return {
-    session: { ...session, downloading: new Map<string, DownloadingEntry>() },
-    interrupted: [...session.downloading.values()],
-  };
-}
-
-/** Best-effort filename for an interruption notice; stored entries may predate the current schema. */
-function interruptedDownloadName(entry: DownloadingEntry): string {
-  try {
-    return composeFilename(entry.download_args);
-  } catch {
-    return "Download";
-  }
-}
-
-/** Session copy safe to persist (credential-bearing headers stripped from plans and media items). */
-export function redactSessionForStorage(session: SessionState): SessionState {
-  const downloading = new Map<string, DownloadingEntry>();
-  for (const [id, entry] of session.downloading) {
-    downloading.set(id, {
-      ...entry,
-      download_args: { ...entry.download_args, headers: redactHeaders(entry.download_args.headers) },
-      media: { ...entry.media, sent_headers: redactHeaders(entry.media.sent_headers) },
-    });
-  }
-  const discovered = new Map<number, TabDiscovered>();
-  for (const [tabId, tab] of session.discovered) {
-    const media = new Map<string, MediaItem>();
-    for (const [hash, item] of tab.media) {
-      media.set(hash, { ...item, sent_headers: redactHeaders(item.sent_headers) });
-    }
-    discovered.set(tabId, { ...tab, media });
-  }
-  return { ...session, downloading, discovered };
-}
-
-/** Validate a plan before it can reach the download queue (review 3.3). */
-export function validateDownloadPlan(plan: DownloadPlan): string | undefined {
-  if (plan === null || typeof plan !== "object") return "Malformed download plan";
-  if (!(plan.url instanceof URL)) return "Malformed media URL";
-  if (plan.url.protocol !== "http:" && plan.url.protocol !== "https:") return "Unsupported media URL scheme";
-  if (plan.url_audio !== undefined && plan.url_audio.protocol !== "http:" && plan.url_audio.protocol !== "https:") {
-    return "Unsupported audio URL scheme";
-  }
-  if (typeof plan.extension !== "string" || !isMediaOutputExtension(plan.extension)) {
-    return "Unsupported output extension";
-  }
-  const subdir = plan.subdir;
-  // Path traversal needs a path separator: a folder name may legitimately contain two dots
-  // ("Season 1..2", a title ending in an ellipsis). Only a real `..`/`.` segment is unsafe.
-  const hasTraversalSegment = subdir.split("/").some((segment) => segment === ".." || segment === ".");
-  if (hasTraversalSegment || subdir.startsWith("/") || subdir.includes("\\")) return "Unsafe download directory";
-  if (/[\r\n\0]/u.test(subdir)) return "Unsafe download directory";
-  const basename = typeof plan.good_basename === "string" ? plan.good_basename : "";
-  if (basename.length === 0 || basename.length > 190) return "Unsafe filename";
-  // Internal dots are valid in a filename (titles commonly end with an ellipsis). Path
-  // traversal needs a separator; the subdir check above handles traversal components.
-  if (basename.includes("/") || basename.includes("\\")) {
-    return "Unsafe filename";
-  }
-  if (/[\r\n\0]/u.test(basename)) return "Unsafe filename";
-  // Chrome validates the composed relative path with its portable filename rules before the
-  // download starts (and refuses it with "Invalid filename"). Checking here fails the download
-  // before the transfer instead of after it; names are normally repaired upstream, so this
-  // guards plans built by anything that bypasses the naming layer.
-  const composed = composeFilename(plan);
-  const composedSegments = composed.split("/");
-  const composedBasename = composedSegments.pop() ?? "";
-  if (!isSafePathComponent(composedBasename)) return "Unsafe filename";
-  if (composedSegments.some((segment) => segment.length > 0 && !isSafePathComponent(segment))) {
-    return "Unsafe download directory";
-  }
-  return undefined;
-}
+/** The behaviour ruleset is optional; give up well before Chrome stops a worker over a slow fetch. */
+const RULESET_TIMEOUT_MS = 15_000;
 
 /** Best-effort URL for logs: direct items keep it in playlist[0].av.video, manifests in url/master_url. */
 function mediaUrl(item: MediaItem): string {
@@ -2592,45 +1709,16 @@ export function deriveCarryGetParams(
   return isFlagEnabled(behaviours, "CARRY_GET_PARAM_WEBSITES", host);
 }
 
-/** Worker errors arrive either as strings or as {download_id, error} objects. */
-function extractWorkerError(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object") {
-    const candidate = (error as { error?: unknown }).error;
-    if (typeof candidate === "string") return candidate;
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string") return message;
-    try {
-      return JSON.stringify(error);
-    } catch {
-      return String(error);
-    }
-  }
-  return String(error);
-}
-
-/** Decode a relay chunk (base64 from the content script). */
-function base64ToBytes(value: string): Uint8Array {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes;
-}
-
-/** Payloads from extension pages arrive serde-tagged; accept plain values too (tests, future UI). */
-function decodeMaybe(value: unknown): unknown {
-  if (value && typeof value === "object" && "__serde_tag" in (value as Record<string, unknown>)) {
-    return decode(value);
-  }
-  return value;
-}
-
 /** Entry point used by `boot.ts`. */
 export function createMediaDownloaderService(options: ServiceWorkerOptions): MediaDownloaderService {
   return new MediaDownloaderService(options);
 }
 
 export {
+  applyDownloadProgress,
+  reconcileRestoredSession,
+  redactSessionForStorage,
+  validateDownloadPlan,
   userAbortReason,
   httpFailureReason,
   otherFailureReason,
@@ -2638,4 +1726,5 @@ export {
   composeFilename,
   normalizeHeaderReplayUrl,
 };
-export type { ContextMenuItem, TabInfo };
+export type { ContextMenuItem, DownloadingEntry, SessionState, TabInfo };
+export type { DownloadedRecord, NotificationRecord, ReconciledSession, TabDiscovered } from "./session-state.js";

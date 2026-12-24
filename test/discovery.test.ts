@@ -10,6 +10,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DiscoveryEngine,
+  RECENT_ITEMS_PER_TYPE,
   SEND_HEADERS_TTL_MS,
   dashPlaylistHash,
   directMediaHash,
@@ -57,15 +58,16 @@ describe("engine: per-tab registry", () => {
     expect(engine.mediaForTab(1).get(first!.hash)).toBe(first);
   });
 
-  it("rejects the 12th item of the same type once 11 are stored (D30)", () => {
+  it("keeps the newest direct files of a long page instead of stopping at eleven", () => {
     const engine = makeEngine();
+    const listed = (index: number): boolean =>
+      engine.mediaForTab(1).has(directMediaHash(new URL(`https://cdn.example.com/media/${index}.mp4`)));
     for (let index = 0; index < 12; index += 1) detectDirect(engine, index);
-    expect(engine.mediaForTab(1).size).toBe(11);
-    expect(
-      engine
-        .mediaForTab(1)
-        .has(directMediaHash(new URL("https://cdn.example.com/media/11.mp4"))),
-    ).toBe(false);
+    expect(engine.mediaForTab(1).size).toBe(12);
+    for (let index = 12; index < RECENT_ITEMS_PER_TYPE + 5; index += 1) detectDirect(engine, index);
+    expect(engine.mediaForTab(1).size).toBe(RECENT_ITEMS_PER_TYPE);
+    expect(listed(4)).toBe(false);
+    expect(listed(RECENT_ITEMS_PER_TYPE + 4)).toBe(true);
   });
 
   it("bounds FIFO_DISCOVERED_WEBSITES registries to 30 items, evicting the oldest (D29)", () => {

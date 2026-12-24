@@ -61,8 +61,8 @@ describe("page relay acknowledgement", () => {
     const relayCalls: RelayCall[] = [];
     const service = makeStubService(gateway, relayCalls);
     await service.start();
-    const internals = service as unknown as { relayRequests: Map<string, { downloadId: string }> };
-    internals.relayRequests.set("live", { downloadId: "download_live" });
+    const internals = service as unknown as { relay: { requests: Map<string, { downloadId: string }> } };
+    internals.relay.requests.set("live", { downloadId: "download_live" });
     const data = Buffer.from(new Uint8Array(12).fill(1)).toString("base64");
 
     await gateway.deliverToService(chunkEnvelope("live", data));
@@ -99,8 +99,8 @@ describe("page relay acknowledgement", () => {
     const relayCalls: RelayCall[] = [];
     const first = makeStubService(gateway, relayCalls);
     await first.start();
-    const internals = first as unknown as { relayRequests: Map<string, { downloadId: string }> };
-    internals.relayRequests.set("inherited", { downloadId: "download_old" });
+    const internals = first as unknown as { relay: { requests: Map<string, { downloadId: string }> } };
+    internals.relay.requests.set("inherited", { downloadId: "download_old" });
     // A terminated worker runs no cleanup code; only its listeners stop mattering.
     const disposers = (first as unknown as { disposers: Array<() => void> }).disposers;
     for (const dispose of disposers.splice(0)) dispose();

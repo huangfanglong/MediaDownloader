@@ -19,7 +19,6 @@ import { Channel } from "../src/protocol/channels.js";
 import { MSG } from "../src/protocol/messages.js";
 import { decode, encode } from "../src/protocol/serde.js";
 import type { Envelope } from "../src/extension/gateways.js";
-import type { MediaItem } from "../src/core/types.js";
 import { createFakeOpfs } from "./helpers/transfer-fakes.js";
 import { FakeChannelHub, createFakeGateway, flush } from "./helpers/service-harness.js";
 

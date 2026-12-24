@@ -139,6 +139,7 @@ describe("header replay cache maintenance", () => {
     expect(rule?.condition).toEqual({
       regexFilter: "^https://v4\\.tulipvid\\.net(?:/|$)",
       resourceTypes: ["xmlhttprequest"],
+      tabIds: [-1],
     });
     const headers = Object.fromEntries(
       (rule?.action.requestHeaders ?? []).map((header) => [header.header, header.value]),

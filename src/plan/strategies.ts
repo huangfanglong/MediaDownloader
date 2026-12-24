@@ -20,7 +20,7 @@ import {
   type PlaylistEntry,
   type SubtitleTrack,
 } from "../core/types.js";
-import { DEMUXER_ORDER } from "../manifests/hls.js";
+import { DEMUXER_ORDER, closestHeightIndex } from "../manifests/hls.js";
 import { containerToMuxer } from "../discovery/classify.js";
 import { normalizeSubdir } from "../naming/safe-path.js";
 
@@ -75,8 +75,14 @@ export function selectPlaylistEntry(
       }
     }
   }
-  const first = playlist[0];
-  return first === undefined ? undefined : { entry: first, index: 0 };
+  // The shipped rule falls back to the best rendition when the exact height is missing, so asking
+  // for 1080p could fetch 4K. Take the closest one that does not exceed the wish instead.
+  const index = closestHeightIndex(
+    playlist.map((entry) => entry.quality.size?.height),
+    preferredHeight,
+  );
+  const entry = playlist[index];
+  return entry === undefined ? undefined : { entry, index };
 }
 
 /** Preview rendition default: 480 → 260 → last (`Qn`, F23). */
