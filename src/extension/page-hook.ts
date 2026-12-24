@@ -17,6 +17,7 @@
 import { Channel, injectedHrefChannel } from "../protocol/channels.js";
 import { parsePlaylist } from "../manifests/hls.js";
 import { probeMpegTsVideoSize } from "../manifests/ts-probe.js";
+import { isSafeManifestChildUrl } from "../transfer/url-safety.js";
 import { focusKey } from "./focus.js";
 import {
   PAGE_ON_MEDIA_HINTS,
@@ -751,11 +752,12 @@ async function fetchPageBytes(
   url: string,
   fetchImpl: typeof fetch,
   maxBytes: number,
+  redirect: RequestRedirect = "follow",
 ): Promise<Uint8Array | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HLS_PAGE_PROBE_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(url, { credentials: "include", signal: controller.signal });
+    const response = await fetchImpl(url, { credentials: "include", redirect, signal: controller.signal });
     if (!response.ok) return undefined;
     return await readLimitedBody(response, maxBytes);
   } catch {
@@ -808,7 +810,11 @@ async function pageHlsQuality(
       const segment = parsed.segments[0];
       // The probe reads MPEG-TS only: fragmented MP4 and encrypted segments cannot answer it.
       if (segment !== undefined && segment.map === undefined && parsed.encryption === undefined) {
-        const segmentBytes = await fetchPageBytes(segment.uri.href, fetchImpl, HLS_PAGE_PROBE_SEGMENT_MAX);
+        // The page named the manifest itself, but this address only comes out of it. Nobody asked for
+        // it, so it must not lead into the user's network, neither directly nor by a redirect.
+        const segmentBytes = isSafeManifestChildUrl(segment.uri, manifestUrl.origin)
+          ? await fetchPageBytes(segment.uri.href, fetchImpl, HLS_PAGE_PROBE_SEGMENT_MAX, "error")
+          : undefined;
         const dimensions = segmentBytes !== undefined ? probeMpegTsVideoSize(segmentBytes) : undefined;
         if (dimensions !== undefined) {
           const duration = segment.duration;

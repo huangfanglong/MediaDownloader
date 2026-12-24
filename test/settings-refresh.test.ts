@@ -26,12 +26,13 @@ const RULES = (selector: string, directory: string): string =>
 /** A service whose pages answer only when the test lets them. */
 async function open() {
   const gateway = createFakeGateway("https://site.test/watch", new Map());
-  const page = { url: "https://site.test/watch", heading: "Episode 1" };
+  const page = { url: "https://site.test/watch", heading: "Episode 1", isBroken: false };
   const questions: Array<{ selector: string; answer: () => void }> = [];
   let isSlow = false;
   gateway.tabs.get = async (id) => ({ id, url: page.url, title: "Test Page", windowId: 1 });
   gateway.scripting.executeInTab = async (_tab, _func, args) => {
     const [selector] = args;
+    if (page.isBroken) throw new Error("Cannot access contents of the page");
     if (typeof selector !== "string") return { title: page.heading } as never;
     const value = `${page.heading} ${selector}`;
     if (!isSlow) return value as never;
@@ -114,6 +115,23 @@ describe("naming settings changed while a page is open", () => {
     app.questions[2]?.answer();
     await first;
     expect(app.target()).toBe("New/Episode 1 h2.mp4");
+    app.service.stop();
+  });
+
+  it("keep the title and the element of a page that cannot be asked again", async () => {
+    const app = await open();
+    const named = app.setRules(RULES("h1", "Shows"));
+    await vi.waitFor(() => expect(app.questions).toHaveLength(1));
+    app.questions[0]?.answer();
+    await named;
+    app.page.isBroken = true;
+    await app.setFolder("Clips");
+    expect(app.target()).toBe("Clips/Shows/Episode 1 h1.mp4");
+    expect(app.service.panelSnapshot().page_title).toBe("Episode 1");
+    // Another element was never seen, so there is nothing to keep for it: the title takes over.
+    await app.setRules(RULES("h2", "Shows"));
+    expect(app.service.getSession().discovered.get(7)?.meta?.smartnaming_rule.selector).toBeNull();
+    expect(app.service.panelSnapshot().page_title).toBe("Episode 1");
     app.service.stop();
   });
 

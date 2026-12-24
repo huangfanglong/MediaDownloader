@@ -34,7 +34,7 @@ describe("manifest page-context fallback", () => {
     const fetchImpl: FetchLike = async (url) => {
       fetched.push(url);
       if (url.endsWith(".m3u8")) return response(403);
-      // A blocked redirect/network failure must also fall back to the page context.
+      // A network failure must also fall back to the page context.
       throw new Error("Failed to fetch");
     };
     const hub = new FakeChannelHub();
@@ -53,7 +53,7 @@ describe("manifest page-context fallback", () => {
       readyTimeoutMs: 500,
       onFetchText: async ({ url }) => {
         pageFetches.push(url);
-        return playlist;
+        return { text: playlist, url };
       },
       onFetchBytes: async ({ url }) => {
         pageBytes.push(url);

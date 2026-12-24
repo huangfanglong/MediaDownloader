@@ -1060,7 +1060,7 @@ describe("exact DNR replay filters (P1 hardening)", () => {
       headers: new Headers([["cookie", "a=1"]]),
     });
     expect(rule.condition).toEqual({
-      regexFilter: "^https://cdn\\.example/media\\?a=1&path=\\*\\^\\?\\(\\)\\[\\]\\{\\}$",
+      regexFilter: "^https://cdn\\.example/media\\?a=1&path=\\*\\^\\?\\(\\)\\[\\]\\{\\}(?:#|$)",
       resourceTypes: ["xmlhttprequest"],
       tabIds: [-1],
     });

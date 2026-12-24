@@ -312,7 +312,7 @@ describe("rate limits that do not go away", () => {
     });
     expect(await worker.runPlan(plan)).toMatchObject({
       tag: "Ok",
-      value: { incomplete: { kind: "missing_segments", missing: 1, total: 60 } },
+      value: { incomplete: [{ kind: "missing_segments", missing: 1, total: 60 }] },
     });
     expect(state.requests).toBeLessThan(90);
   });

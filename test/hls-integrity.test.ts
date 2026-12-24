@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchBytesInPage } from "../src/extension/content-script.js";
 import { Channel } from "../src/protocol/channels.js";
 import { RELAY_MESSAGES } from "../src/protocol/rebuild-messages.js";
+import { reportFinished } from "../src/extension/download-report.js";
+import { applyOutputFormat } from "../src/plan/output-format.js";
 import { bytesForRange } from "../src/transfer/range-integrity.js";
 import type { FetchLike } from "../src/transfer/fetch.js";
 import { fakeFfmpeg, makeWorker, planFor, reply } from "./helpers/worker-harness.js";
@@ -127,7 +129,7 @@ describe("files that are not the whole media", () => {
   it("reports the segments that were left out", async () => {
     expect(await run(media(segments(100)), /\/s4[0-4]\.ts/u)).toMatchObject({
       tag: "Ok",
-      value: { incomplete: { kind: "missing_segments", missing: 5, total: 100, seconds: 30 } },
+      value: { incomplete: [{ kind: "missing_segments", missing: 5, total: 100, seconds: 30 }] },
     });
     const whole = await run(media(segments(100)));
     expect(whole.tag === "Ok" && whole.value.incomplete).toBeUndefined();
@@ -140,8 +142,45 @@ describe("files that are not the whole media", () => {
 
   it("recognises a live window, and does not call a finished video live for lacking an end marker", async () => {
     const live = await run(media(["#EXT-X-MEDIA-SEQUENCE:812", ...segments(5)], false));
-    expect(live).toMatchObject({ tag: "Ok", value: { incomplete: { kind: "live_window", seconds: 30 } } });
+    expect(live).toMatchObject({ tag: "Ok", value: { incomplete: [{ kind: "live_window", seconds: 30 }] } });
     const unmarked = await run(media(segments(50), false));
     expect(unmarked.tag === "Ok" && unmarked.value.incomplete).toBeUndefined();
+  });
+
+  it("tells about the subtitles of a transport stream that MP4 cannot hold, next to other gaps", async () => {
+    const finish = async (subtitles: boolean, missing?: RegExp) => {
+      const { worker } = makeWorker(
+        async (url) => {
+          if (url.endsWith(".m3u8")) return reply(200, media(segments(100)));
+          return missing?.test(url) ? reply(404) : reply(200, new Uint8Array(500));
+        },
+        { ffmpeg: fakeFfmpeg({ extras: { subtitles } }) },
+      );
+      const outcome = await worker.runPlan(applyOutputFormat(planFor("https://cdn.test/v.m3u8"), "mp4"));
+      if (outcome.tag === "Err") throw new Error(outcome.error);
+      expect(outcome.value.output_extension).toBe("mp4");
+      return outcome.value;
+    };
+    expect((await finish(false)).incomplete).toBeUndefined();
+    expect((await finish(true)).incomplete).toEqual([{ kind: "dropped_streams", streams: ["subtitles"] }]);
+    const both = await finish(true, /\/s4[01]\.ts/u);
+    expect(reportFinished(planFor("https://cdn.test/v.m3u8"), both).notification).toEqual({
+      type: "download_incomplete",
+      message: "clip.mp4: 2 of 100 parts could not be downloaded, about 0:12; its subtitles do not fit into this format",
+    });
+  });
+
+  it("tells about subtitles that a merge with a separate audio track leaves behind", async () => {
+    const master = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="A",DEFAULT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="a"\nvideo.m3u8';
+    const { worker } = makeWorker(
+      async (url) => {
+        if (url.endsWith("master.m3u8")) return reply(200, master);
+        return url.endsWith(".m3u8") ? reply(200, media(segments(2))) : reply(200, new Uint8Array(900));
+      },
+      { ffmpeg: fakeFfmpeg({ extras: { subtitles: true } }) },
+    );
+    expect(await worker.runPlan(planFor("https://cdn.test/master.m3u8"))).toMatchObject({
+      value: { output_extension: "mp4", incomplete: [{ kind: "dropped_streams", streams: ["subtitles"] }] },
+    });
   });
 });

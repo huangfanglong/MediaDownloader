@@ -152,11 +152,14 @@ const webRequestGateway = (): WebRequestGateway => {
       api.webRequest.onResponseStarted.addListener(listener, filter, extra);
       return () => api.webRequest.onResponseStarted.removeListener(listener);
     },
-    onBeforeRedirect: (handler, filter) => {
+    onRedirectOrError: (handler, filter) => {
       const listener = (details: ChromeNamespace): void =>
-        handler({ ...toDetails(details), redirectUrl: details.redirectUrl });
-      api.webRequest.onBeforeRedirect.addListener(listener, filter);
-      return () => api.webRequest.onBeforeRedirect.removeListener(listener);
+        handler({ ...toDetails(details), ...(details.redirectUrl ? { redirectUrl: details.redirectUrl } : {}) });
+      const events = [api.webRequest.onBeforeRedirect, api.webRequest.onErrorOccurred];
+      for (const event of events) event.addListener(listener, filter);
+      return () => {
+        for (const event of events) event.removeListener(listener);
+      };
     },
   };
 };

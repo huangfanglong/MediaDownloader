@@ -111,35 +111,53 @@ describe("subtitles and attachments", () => {
   };
 
   it("are copied into MKV, and text subtitles are carried over to MP4", async () => {
-    const mkv = await convert("mkv", { extras: true });
+    const both = { subtitles: true, attachments: true };
+    const mkv = await convert("mkv", { extras: both });
     expect(mkv.tried).toEqual(["copy"]);
     expect(mkv.outcome.tag === "Ok" && mkv.outcome.value.incomplete).toBeUndefined();
-    expect((await convert("mp4", { extras: true })).tried).toEqual(["mov_text"]);
+    const mp4 = await convert("mp4", { extras: both });
+    expect(mp4.tried).toEqual(["mov_text"]);
+    // The subtitles made it, but MP4 has no place for attached files, whatever the job reports.
+    expect(mp4.outcome).toMatchObject({ value: { incomplete: [{ kind: "dropped_streams", streams: ["attachments"] }] } });
+    const subtitlesOnly = await convert("mp4", { extras: { subtitles: true } });
+    expect(subtitlesOnly.outcome.tag === "Ok" && subtitlesOnly.outcome.value.incomplete).toBeUndefined();
   });
 
   it("are rewritten when the container cannot take them as they are", async () => {
-    const { outcome, tried } = await convert("mkv", { extras: true, fail: (job) => subtitlesOf(job.args) === "copy" });
+    const { outcome, tried } = await convert("mkv", { extras: { subtitles: true }, fail: (job) => subtitlesOf(job.args) === "copy" });
     expect(tried).toEqual(["copy", "srt"]);
     expect(outcome.tag === "Ok" && outcome.value.incomplete).toBeUndefined();
   });
 
   it("are not lost without a word when nothing else works", async () => {
-    const { outcome, tried } = await convert("mkv", { extras: true, fail: (job) => subtitlesOf(job.args) !== undefined });
+    const { outcome, tried } = await convert("mkv", {
+      extras: { subtitles: true },
+      fail: (job) => subtitlesOf(job.args) !== undefined,
+    });
     expect(tried).toEqual(["copy", "srt", undefined]);
     if (outcome.tag === "Err") throw new Error(outcome.error);
-    expect(outcome.value.incomplete).toEqual({ kind: "dropped_streams" });
+    expect(outcome.value.incomplete).toEqual([{ kind: "dropped_streams", streams: ["subtitles"] }]);
     expect(reportFinished(direct("talk.webm", "webm"), outcome.value)).toMatchObject({
       notification: {
         type: "download_incomplete",
-        message: "clip.mkv: its subtitles or attachments do not fit into this format",
+        message: "clip.mkv: its subtitles do not fit into this format",
       },
     });
   });
 
   it("cost a file without any of them no extra attempt", async () => {
-    const { outcome, tried } = await convert("mkv", { extras: false, fail: () => true });
+    const { outcome, tried } = await convert("mkv", { extras: {}, fail: () => true });
     expect(outcome.tag).toBe("Err");
     expect(tried).toEqual([undefined]);
+  });
+
+  it("are mentioned even when only the failed attempts gave them away", async () => {
+    const { outcome } = await convert("mkv", { extras: undefined, fail: (job) => subtitlesOf(job.args) !== undefined });
+    if (outcome.tag === "Err") throw new Error(outcome.error);
+    expect(outcome.value.incomplete).toEqual([{ kind: "dropped_streams", streams: [] }]);
+    expect(reportFinished(direct("talk.webm", "webm"), outcome.value).notification.message).toBe(
+      "clip.mkv: its subtitles or attachments do not fit into this format",
+    );
   });
 });
 

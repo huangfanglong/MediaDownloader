@@ -42,6 +42,7 @@ import {
 } from "../transfer/assemble.js";
 import type { HlsInitSegment, HlsSegment as TransferSegment, SegmentDescriptor } from "../transfer/assemble.js";
 import type { HlsSegment as ParsedSegment } from "../manifests/hls.js";
+import { checkedFetch, type RedirectStep } from "../transfer/checked-fetch.js";
 import {
   headersForPlan,
   fetchBytes,
@@ -52,6 +53,7 @@ import { resolveTransferLimits, type TransferLimits } from "../transfer/limits.j
 import {
   convertArgs,
   defaultVendorBase,
+  keptExtras,
   FfmpegAbortedError,
   FfmpegInputTooLargeError,
   FfmpegOutputTooLargeError,
@@ -77,6 +79,7 @@ import {
   sleepWithAbort,
   withSegmentRetry,
   withManifestRetry,
+  type RetryError,
 } from "../transfer/retry.js";
 import { isSafeManifestChildUrl, isSafeSegmentUrl } from "../transfer/url-safety.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
@@ -136,6 +139,29 @@ interface ActiveDownload {
   lastProgressWasKnown?: boolean;
 }
 
+/** The service answers after two seconds at the latest, see redirects.ts. */
+const NEXT_STOP_TIMEOUT_MS = 5_000;
+
+/** Messages that answer a question of the worker. */
+const ANSWERS: ReadonlySet<string> = new Set([
+  RELAY_MESSAGES.WorkerFetchTextResult,
+  RELAY_MESSAGES.WorkerFetchBytesResult,
+  RELAY_MESSAGES.WorkerNextStopResult,
+]);
+
+/** Text of a playlist and the address it finally came from, where relative addresses in it start. */
+interface PlaylistText {
+  text: string;
+  url: URL;
+}
+
+/** One line about a failed request. A refusal is a complete sentence already. */
+function failureText(error: RetryError, prefix = ""): string {
+  if (error.kind === "refused" && error.message !== undefined) return error.message;
+  const status = error.status !== undefined ? ` ${error.status}` : "";
+  return `${prefix}${error.kind}${status}: ${error.message ?? "download failed"}`;
+}
+
 /** A finished staged file plus the metadata the transfer paths need. */
 interface StagedTransfer {
   filename: string;
@@ -174,21 +200,42 @@ function impossibleFormat(plan: DownloadPlan): string | undefined {
 interface TransferContext {
   /** Collects why the output is not the whole media. */
   gaps: IncompleteReason[];
-  /** Text of the plan's own playlist when it was already read to resolve the plan. */
-  playlist?: string;
+  /** The plan's own playlist when it was already read to resolve the plan. */
+  playlist?: PlaylistText;
 }
 
-/** One reason for the whole file: missing parts outrank a live window, tracks are added up. */
-function mergeGaps(gaps: readonly IncompleteReason[]): IncompleteReason | undefined {
+/** One reason of each kind for the whole file; the counts of its tracks are added up. */
+function mergeGaps(gaps: readonly IncompleteReason[]): IncompleteReason[] {
   const missing = gaps.filter((gap) => gap.kind === "missing_segments");
-  if (missing.length === 0) return gaps[0];
-  const seconds = Math.max(...missing.map((gap) => gap.seconds ?? 0));
-  return {
-    kind: "missing_segments",
-    missing: missing.reduce((sum, gap) => sum + gap.missing, 0),
-    total: missing.reduce((sum, gap) => sum + gap.total, 0),
-    ...(seconds > 0 ? { seconds } : {}),
-  };
+  const live = gaps.find((gap) => gap.kind === "live_window");
+  const dropped = gaps.filter((gap) => gap.kind === "dropped_streams");
+  const seconds = Math.max(0, ...missing.map((gap) => gap.seconds ?? 0));
+  return [
+    ...(missing.length === 0
+      ? []
+      : [
+          {
+            kind: "missing_segments" as const,
+            missing: missing.reduce((sum, gap) => sum + gap.missing, 0),
+            total: missing.reduce((sum, gap) => sum + gap.total, 0),
+            ...(seconds > 0 ? { seconds } : {}),
+          },
+        ]),
+    ...(live === undefined ? [] : [live]),
+    ...(dropped.length === 0
+      ? []
+      : [{ kind: "dropped_streams" as const, streams: [...new Set(dropped.flatMap((gap) => gap.streams))] }]),
+  ];
+}
+
+/** Remember what a finished job had to leave out of the extra streams its input has. */
+function noteOmitted(
+  context: TransferContext,
+  facts: MediaFacts | undefined,
+  kept: Pick<MediaFacts, "subtitles" | "attachments"> = { subtitles: false, attachments: false },
+): void {
+  const streams = (["subtitles", "attachments"] as const).filter((kind) => facts?.[kind] === true && !kept[kind]);
+  if (streams.length > 0) context.gaps.push({ kind: "dropped_streams", streams });
 }
 
 export class DownloadWorker {
@@ -214,14 +261,8 @@ export class DownloadWorker {
   /** Serialises every ffmpeg job so the active-plan log marker has one owner. */
   private ffmpegTail: Promise<void> = Promise.resolve();
   private announcedReady = false;
-  private readonly pendingTextRequests = new Map<
-    string,
-    { resolve: (value: string | undefined) => void }
-  >();
-  private readonly pendingByteRequests = new Map<
-    string,
-    { resolve: (value: string | undefined) => void }
-  >();
+  /** Questions the service has not answered yet, by request id. */
+  private readonly questions = new Map<string, (answer: Record<string, unknown>) => void>();
 
   constructor(deps: DownloadWorkerDeps) {
     this.deps = deps;
@@ -262,30 +303,9 @@ export class DownloadWorker {
     const envelope = raw as { msg?: { name?: string; data?: unknown }; channel?: number };
     if (!envelope?.msg) return;
     if (envelope.channel === Channel.FromServiceToWorker) {
-      if (envelope.msg.name === RELAY_MESSAGES.WorkerFetchTextResult) {
-        const payload = envelope.msg.data as {
-          request_id?: unknown;
-          ok?: unknown;
-          text?: unknown;
-        };
-        if (typeof payload?.request_id !== "string") return;
-        const pending = this.pendingTextRequests.get(payload.request_id);
-        if (pending === undefined) return;
-        this.pendingTextRequests.delete(payload.request_id);
-        pending.resolve(payload.ok === true && typeof payload.text === "string" ? payload.text : undefined);
-        return;
-      }
-      if (envelope.msg.name === RELAY_MESSAGES.WorkerFetchBytesResult) {
-        const payload = envelope.msg.data as {
-          request_id?: unknown;
-          ok?: unknown;
-          base64?: unknown;
-        };
-        if (typeof payload?.request_id !== "string") return;
-        const pending = this.pendingByteRequests.get(payload.request_id);
-        if (pending === undefined) return;
-        this.pendingByteRequests.delete(payload.request_id);
-        pending.resolve(payload.ok === true && typeof payload.base64 === "string" ? payload.base64 : undefined);
+      if (ANSWERS.has(envelope.msg.name ?? "")) {
+        const answer = envelope.msg.data as Record<string, unknown> | undefined;
+        this.questions.get(String(answer?.request_id))?.(answer?.ok === true ? answer : {});
         return;
       }
       if (envelope.msg.name === MSG.worker.IsReady) {
@@ -513,6 +533,7 @@ export class DownloadWorker {
 
   /** Fetch one whole track (bounded ranges for googlevideo-style URLs). */
   private async fetchSourceBytes(
+    fetchImpl: FetchLike,
     url: URL,
     headers: Headers,
     signal?: AbortSignal,
@@ -521,20 +542,19 @@ export class DownloadWorker {
   ): Promise<Result<Uint8Array, string>> {
     const scopedHeaders = scopedHeadersFor(url.href, captureOrigin, headers);
     if (isRangeBoundCdn(url)) {
-      const ranged = await fetchRanged(this.deps.fetchImpl, url, scopedHeaders, {
+      const ranged = await fetchRanged(fetchImpl, url, scopedHeaders, {
         signal,
         redirect: "error",
         onBytes: (fetched, total) => onProgress?.(fetched, total),
         maxBytes: this.limits.maxTrackBytes,
       });
       if (ranged.tag === "Err") {
-        const status = ranged.error.status !== undefined ? ` ${ranged.error.status}` : "";
-        return err(`${ranged.error.kind}${status}: ${ranged.error.message ?? "download failed"}`);
+        return err(failureText(ranged.error));
       }
       return ok(ranged.value.bytes);
     }
     const fetched = await fetchBytes(
-      this.deps.fetchImpl,
+      fetchImpl,
       url.href,
       { headers: scopedHeaders },
       {
@@ -550,8 +570,7 @@ export class DownloadWorker {
       },
     );
     if (fetched.tag === "Err") {
-      const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
-      return err(`${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"}`);
+      return err(failureText(fetched.error));
     }
     return ok(fetched.value.bytes);
   }
@@ -578,6 +597,7 @@ export class DownloadWorker {
     sourceExtension: string,
     signal?: AbortSignal,
   ): Promise<Result<StagedTransfer, string>> {
+    const fetchImpl = this.fetchFor(plan.download_id);
     let extension = sourceExtension;
     let staged: StagedFile | undefined;
     let total = 0;
@@ -614,7 +634,7 @@ export class DownloadWorker {
     const scopedHeaders = scopedHeadersFor(plan.url.href, captureOrigin, headers);
     try {
       if (isRangeBoundCdn(plan.url)) {
-        const ranged = await fetchRanged(this.deps.fetchImpl, plan.url, scopedHeaders, {
+        const ranged = await fetchRanged(fetchImpl, plan.url, scopedHeaders, {
           signal,
           redirect: "error",
           onChunk,
@@ -624,14 +644,12 @@ export class DownloadWorker {
         });
         if (ranged.tag === "Err") {
           if (staged !== undefined) await staged.abort().catch(() => undefined);
-          const status = ranged.error.status !== undefined ? ` ${ranged.error.status}` : "";
-          return err(`ranged ${ranged.error.kind}${status}: ${ranged.error.message ?? "download failed"}`);
+          return err(failureText(ranged.error, "ranged "));
         }
       } else {
         const directUrl = plan.url.href;
-        // A redirect is reported to the service, which checks its target before asking for it.
         let fetched = await fetchBytes(
-          this.deps.fetchImpl,
+          fetchImpl,
           directUrl,
           { headers: scopedHeaders },
           { signal, onChunk, onTotalSize, redirect: "error" },
@@ -644,7 +662,7 @@ export class DownloadWorker {
         ) {
           console.info("[media-downloader] retrying direct request with Range: bytes=0-", directUrl);
           fetched = await fetchBytes(
-            this.deps.fetchImpl,
+            fetchImpl,
             directUrl,
             { headers: scopedHeaders, range: "bytes=0-" },
             { signal, onChunk, onTotalSize, redirect: "error" },
@@ -652,8 +670,7 @@ export class DownloadWorker {
         }
         if (fetched.tag === "Err") {
           if (staged !== undefined) await staged.abort().catch(() => undefined);
-          const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
-          return err(`${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"} (${directUrl})`);
+          return err(`${failureText(fetched.error)} (${directUrl})`);
         }
       }
       if (total < MIN_OUTPUT_BYTES || staged === undefined) {
@@ -696,6 +713,7 @@ export class DownloadWorker {
 
   /** Stream one adaptive track into OPFS; it becomes a WORKERFS input for the merge. */
   private async stageSourceTrack(
+    fetchImpl: FetchLike,
     root: OpfsRoot,
     url: URL,
     headers: Headers,
@@ -720,7 +738,7 @@ export class DownloadWorker {
     };
     try {
       if (isRangeBoundCdn(url)) {
-        const ranged = await fetchRanged(this.deps.fetchImpl, url, scopedHeaders, {
+        const ranged = await fetchRanged(fetchImpl, url, scopedHeaders, {
           signal,
           redirect: "error",
           onChunk,
@@ -731,12 +749,11 @@ export class DownloadWorker {
         });
         if (ranged.tag === "Err") {
           await staged.abort();
-          const status = ranged.error.status !== undefined ? ` ${ranged.error.status}` : "";
-          return err(`ranged ${ranged.error.kind}${status}: ${ranged.error.message ?? "download failed"}`);
+          return err(failureText(ranged.error, "ranged "));
         }
       } else {
         const fetched = await fetchBytes(
-          this.deps.fetchImpl,
+          fetchImpl,
           url.href,
           { headers: scopedHeaders },
           {
@@ -753,8 +770,7 @@ export class DownloadWorker {
         );
         if (fetched.tag === "Err") {
           await staged.abort();
-          const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
-          return err(`${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"}`);
+          return err(failureText(fetched.error));
         }
       }
       const finished = await staged.finish();
@@ -922,7 +938,7 @@ export class DownloadWorker {
   /** Execute one plan into a staged file and a blob URL. */
   async runPlan(plan: DownloadPlan, signal?: AbortSignal): Promise<Result<TransferOutcome, string>> {
     const gaps: IncompleteReason[] = [];
-    let playlist: string | undefined;
+    let playlist: PlaylistText | undefined;
     if (isHlsStrategy(plan.strategy) && plan.url_audio === undefined) {
       const resolved = await this.resolveHlsPlan(plan, signal);
       if (resolved.tag === "Err") return resolved;
@@ -930,7 +946,7 @@ export class DownloadWorker {
     }
     const result = await this.transferPlan(plan, signal, { gaps, playlist });
     const incomplete = mergeGaps(gaps);
-    return result.tag === "Ok" && incomplete !== undefined
+    return result.tag === "Ok" && incomplete.length > 0
       ? ok({ ...result.value, incomplete })
       : result;
   }
@@ -947,21 +963,21 @@ export class DownloadWorker {
   private async resolveHlsPlan(
     plan: DownloadPlan,
     signal: AbortSignal | undefined,
-  ): Promise<Result<{ plan: DownloadPlan; playlist?: string }, string>> {
+  ): Promise<Result<{ plan: DownloadPlan; playlist?: PlaylistText }, string>> {
     const captureOrigin =
       plan.headers_origin !== undefined && plan.headers_origin !== ""
         ? plan.headers_origin
         : plan.url.origin;
-    const text = await this.fetchPlaylistText(
+    const playlist = await this.fetchPlaylistText(
       plan.download_id,
       plan.url,
       captureOrigin,
       headersForPlan(plan.headers),
       signal,
     );
-    if (text.tag === "Err") return text;
-    const parsed = parsePlaylist(text.value, plan.url);
-    if (parsed.kind !== "master") return ok({ plan, playlist: text.value });
+    if (playlist.tag === "Err") return playlist;
+    const parsed = parsePlaylist(playlist.value.text, playlist.value.url);
+    if (parsed.kind !== "master") return ok({ plan, playlist: playlist.value });
     const variant =
       parsed.variants[
         closestHeightIndex(
@@ -997,6 +1013,7 @@ export class DownloadWorker {
     const root = await this.deps.openRoot();
     if (!root) return err("staging unavailable");
     const headers = headersForPlan(plan.headers);
+    const fetchImpl = this.fetchFor(plan.download_id);
     const captureOrigin =
       plan.headers_origin !== undefined && plan.headers_origin !== ""
         ? plan.headers_origin
@@ -1049,9 +1066,9 @@ export class DownloadWorker {
           if (target === "mp3") return err("ffmpeg unavailable: audio extraction unsupported");
           // No FFmpeg: fetch both tracks and merge them into a staged file with the in-memory
           // fMP4 muxer (fragmented MP4 inputs only); the merged file is never buffered whole.
-          const videoBytes = await this.fetchSourceBytes(plan.url, headers, signal, reportSourceProgress(0), captureOrigin);
+          const videoBytes = await this.fetchSourceBytes(fetchImpl, plan.url, headers, signal, reportSourceProgress(0), captureOrigin);
           if (videoBytes.tag === "Err") return videoBytes;
-          const audioBytes = await this.fetchSourceBytes(plan.url_audio, headers, signal, reportSourceProgress(1), captureOrigin);
+          const audioBytes = await this.fetchSourceBytes(fetchImpl, plan.url_audio, headers, signal, reportSourceProgress(1), captureOrigin);
           if (audioBytes.tag === "Err") return audioBytes;
           const muxed = await this.muxStagedTracks(root, plan, videoBytes.value, audioBytes.value);
           if (muxed.tag === "Err") return muxed;
@@ -1064,6 +1081,7 @@ export class DownloadWorker {
           return ok(this.stagedOutcome(plan, muxed.value, "mp4"));
         } else if (target === "mp3") {
           const audioStaged = await this.stageSourceTrack(
+            fetchImpl,
             root,
             plan.url_audio,
             headers,
@@ -1098,6 +1116,7 @@ export class DownloadWorker {
           }
         } else {
           const videoStaged = await this.stageSourceTrack(
+            fetchImpl,
             root,
             plan.url,
             headers,
@@ -1108,6 +1127,7 @@ export class DownloadWorker {
           );
           if (videoStaged.tag === "Err") return videoStaged;
           const audioStaged = await this.stageSourceTrack(
+            fetchImpl,
             root,
             plan.url_audio,
             headers,
@@ -1271,6 +1291,8 @@ export class DownloadWorker {
           }
           const outputName = `out.${container}`;
           this.emitProgress(plan.download_id, { status: "finalizing" });
+          // A merge takes one video and one audio track; anything else in the video is left behind.
+          const facts = await this.inspect(videoFinished.file, signal);
           const merged = await this.runFfmpegStaged(
             {
               inputs: [
@@ -1289,6 +1311,7 @@ export class DownloadWorker {
           );
           if (merged.tag === "Err") return merged;
           console.info("[media-downloader] ffmpeg merged HLS tracks", merged.value.totalBytes, "bytes", container);
+          noteOmitted(context, facts);
           const targetFormat = plan.output_format ?? (plan.muxer === "mp3" ? "mp3" : container);
           if (targetFormat !== container) {
             desiredFormat = targetFormat;
@@ -1357,6 +1380,8 @@ export class DownloadWorker {
       if (shouldRemux) {
         if (finished === undefined) bytes = assembled.value.bytes;
         try {
+          // The subtitles of a transport stream are pictures or teletext, which MP4 cannot hold.
+          const facts = finished === undefined ? undefined : await this.inspect(finished.file, signal);
           const inputName = finished !== undefined ? finished.filename : "input.m2ts";
           const remuxed = await this.runFfmpegStaged(
             {
@@ -1374,6 +1399,7 @@ export class DownloadWorker {
           if (remuxed.tag === "Err") throw new Error(remuxed.error);
           if (remuxed.value.totalBytes < MIN_OUTPUT_BYTES) throw new Error("FFmpeg produced an empty MP4");
           console.info("[media-downloader] remuxed HLS TS to mp4", remuxed.value.totalBytes, "bytes");
+          noteOmitted(context, facts);
           return ok(this.stagedOutcome(plan, remuxed.value, "mp4"));
         } catch (error) {
           return err(`MP4 remux failed: ${String(error)}`);
@@ -1491,7 +1517,7 @@ export class DownloadWorker {
           const transcode = attempts[0] ?? false;
           if (conversionInput !== undefined) {
             const extraModes: ExtraStreams[] =
-              facts?.hasExtras === false
+              facts !== undefined && !facts.subtitles && !facts.attachments
                 ? ["drop"]
                 : targetContainer === "mp4"
                   ? ["convert", "drop"]
@@ -1512,8 +1538,12 @@ export class DownloadWorker {
                 plan.download_id,
                 signal,
               );
-              if (converted.tag === "Ok" && extras === "drop" && facts?.hasExtras !== false) {
-                context.gaps.push({ kind: "dropped_streams" });
+              if (converted.tag === "Ok") {
+                noteOmitted(context, facts, keptExtras(targetContainer, extras));
+                // Without knowing the streams: it only worked once they were left out.
+                if (facts === undefined && extras === "drop") {
+                  context.gaps.push({ kind: "dropped_streams", streams: [] });
+                }
               }
               if (converted.tag === "Ok" || converted.error === "user_abort") break;
             }
@@ -1609,11 +1639,12 @@ export class DownloadWorker {
       // fetchPlaylistText now returns "user_abort" for aborted requests
       return err(playlistResult.error);
     }
-    let parsed = parsePlaylist(playlistResult.value, plan.url);
-    if (parsed.kind === "invalid" && looksLikeJsonText(playlistResult.value)) {
+    const { text, url: playlistUrl } = playlistResult.value;
+    let parsed = parsePlaylist(text, playlistUrl);
+    if (parsed.kind === "invalid" && looksLikeJsonText(text)) {
       // DASH-in-JSON manifests (the `master.json` class) ride the HLS pipeline: map the JSON onto
       // the media-playlist shape the segment machinery consumes.
-      const json = parseJsonMediaManifest(playlistResult.value, plan.url);
+      const json = parseJsonMediaManifest(text, playlistUrl);
       if (json.tag === "Ok") parsed = json.value.playlist;
     }
     if (parsed.kind === "invalid") return err(parsed.reason);
@@ -1659,7 +1690,7 @@ export class DownloadWorker {
     // with tokens).
     for (const descriptor of descriptors) {
       const segmentUrl = new URL(descriptor.url);
-      if (!isSafeSegmentUrl(segmentUrl, plan.url)) {
+      if (!isSafeSegmentUrl(segmentUrl, playlistUrl)) {
         return err(`Segment ${refusedTarget(segmentUrl)} refused by URL-safety gate`);
       }
     }
@@ -1776,6 +1807,8 @@ export class DownloadWorker {
           : { percent: { is_known: false, value: 0 } }),
       });
     };
+
+    const fetchImpl = this.fetchFor(plan.download_id);
 
     // Slow segment requests only after the server explicitly says it is rate limiting. A 403 before
     // any 429 is an authorization rejection (for example a missing bot-protection cookie or page
@@ -1908,7 +1941,7 @@ export class DownloadWorker {
           const wanted = descriptor.range === undefined ? undefined : parseByteRange(descriptor.range);
           const wantedBytes = wanted === undefined ? undefined : wanted.end - wanted.start + 1;
           const result = await fetchBytes(
-            this.deps.fetchImpl,
+            fetchImpl,
             descriptor.url,
             { headers: descriptor.requestHeaders, ...(descriptor.range ? { range: descriptor.range } : {}) },
             {
@@ -2016,7 +2049,9 @@ export class DownloadWorker {
               describeSegmentTarget(descriptor.url),
             );
           }
-          if (first.tag === "Err" && isRateLimitFailure(first.error)) return first;
+          if (first.tag === "Err" && (isRateLimitFailure(first.error) || first.error.kind === "refused")) {
+            return first;
+          }
           if (
             first.tag === "Err" &&
             first.error.kind !== "aborted" &&
@@ -2057,6 +2092,12 @@ export class DownloadWorker {
             fatal =
               `Server rate limit reached (HTTP ${response.error.status ?? "?"}); ` +
               "try again later";
+            throw new Error(fatal);
+          }
+          // A stream that leads into the user's network is refused as a whole, like one that names
+          // such an address outright.
+          if (response.error.kind === "refused") {
+            fatal = failureText(response.error);
             throw new Error(fatal);
           }
           // An over-ceiling body is not a transient failure and must not be skipped like one: the
@@ -2186,7 +2227,7 @@ export class DownloadWorker {
     captureOrigin: string,
     headers: Headers,
     signal?: AbortSignal,
-  ): Promise<Result<string, string>> {
+  ): Promise<Result<PlaylistText, string>> {
     // A playlist this transfer was pointed at obeys the segment policy: unsafe URLs are refused
     // before any request, and captured credentials never leave the origin they were captured for.
     if (!isSafeManifestChildUrl(url, captureOrigin)) {
@@ -2194,9 +2235,10 @@ export class DownloadWorker {
     }
     const scoped = scopedHeadersFor(url.href, captureOrigin, headers);
     // use tested withManifestRetry instead of hand-rolled loop
+    const fetchImpl = this.fetchFor(downloadId);
     const response = await withManifestRetry(async () => {
       return fetchBytes(
-        this.deps.fetchImpl,
+        fetchImpl,
         url.href,
         { headers: scoped },
         { signal, maxBytes: MAX_HLS_MANIFEST_BYTES, redirect: "error" },
@@ -2208,6 +2250,7 @@ export class DownloadWorker {
       if (response.error.kind === "aborted") {
         return err("user_abort");
       }
+      if (response.error.kind === "refused") return err(failureText(response.error));
       if (response.error.kind !== "too_large") {
         // Some CDNs reject extension-originated requests but accept the page's own fetch.
         const viaPage = await this.requestPagePlaylist(downloadId, url.href, signal);
@@ -2228,66 +2271,81 @@ export class DownloadWorker {
       return err(`${response.error.message ?? "manifest fetch failed"}${status}`);
     }
 
-    return ok(new TextDecoder().decode(response.value.bytes));
-  }
-
-  /** Ask the service to fetch a manifest text through the originating page frame. */
-  private requestPagePlaylist(
-    downloadId: string,
-    href: string,
-    signal?: AbortSignal,
-  ): Promise<string | undefined> {
-    if (signal?.aborted) return Promise.resolve(undefined);
-    const requestId = crypto.randomUUID();
-    return new Promise((resolve) => {
-      const finish = (value: string | undefined): void => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        this.pendingTextRequests.delete(requestId);
-        resolve(value);
-      };
-      const onAbort = (): void => finish(undefined);
-      const timer = setTimeout(() => finish(undefined), 20_000);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.pendingTextRequests.set(requestId, { resolve: finish });
-      this.post(
-        RELAY_MESSAGES.WorkerFetchTextRequest,
-        { request_id: requestId, download_id: downloadId, url: href },
-        Channel.FromWorkerToService,
-      );
+    return ok({
+      text: new TextDecoder().decode(response.value.bytes),
+      url: new URL(response.value.finalUrl ?? url.href),
     });
   }
 
-  /** Ask the service to fetch a segment through the originating page frame. */
-  private requestPageBytes(
+  /** Ask the service something only it can find out; an empty object when it cannot, either. */
+  private ask(
+    name: string,
+    question: { download_id: string } & Record<string, unknown>,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return Promise.resolve({});
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const finish = (answer: Record<string, unknown>): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.questions.delete(requestId);
+        resolve(answer);
+      };
+      const onAbort = (): void => finish({});
+      const timer = setTimeout(() => finish({}), timeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.questions.set(requestId, finish);
+      this.post(name, { request_id: requestId, ...question }, Channel.FromWorkerToService);
+    });
+  }
+
+  /** A manifest text, fetched by the originating page frame. */
+  private async requestPagePlaylist(
+    downloadId: string,
+    href: string,
+    signal?: AbortSignal,
+  ): Promise<PlaylistText | undefined> {
+    const answer = await this.ask(
+      RELAY_MESSAGES.WorkerFetchTextRequest,
+      { download_id: downloadId, url: href },
+      20_000,
+      signal,
+    );
+    if (typeof answer.text !== "string") return undefined;
+    return { text: answer.text, url: new URL(typeof answer.url === "string" ? answer.url : href) };
+  }
+
+  /** A segment (or the given part of it) as base64, fetched by the originating page frame. */
+  private async requestPageBytes(
     downloadId: string,
     href: string,
     range: string | undefined,
     signal?: AbortSignal,
   ): Promise<string | undefined> {
-    if (signal?.aborted) return Promise.resolve(undefined);
-    const requestId = crypto.randomUUID();
-    return new Promise((resolve) => {
-      const finish = (value: string | undefined): void => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        this.pendingByteRequests.delete(requestId);
-        resolve(value);
-      };
-      const onAbort = (): void => finish(undefined);
-      const timer = setTimeout(() => finish(undefined), 30_000);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.pendingByteRequests.set(requestId, { resolve: finish });
-      this.post(
-        RELAY_MESSAGES.WorkerFetchBytesRequest,
-        {
-          request_id: requestId,
-          download_id: downloadId,
-          url: href,
-          ...(range === undefined ? {} : { range }),
-        },
-        Channel.FromWorkerToService,
+    const answer = await this.ask(
+      RELAY_MESSAGES.WorkerFetchBytesRequest,
+      { download_id: downloadId, url: href, ...(range === undefined ? {} : { range }) },
+      30_000,
+      signal,
+    );
+    return typeof answer.base64 === "string" ? answer.base64 : undefined;
+  }
+
+  /**
+   * The `fetch` for everything a download requests. Its requests never follow a redirect by
+   * themselves; the service sees where a refused one pointed to and checks that address first.
+   */
+  private fetchFor(downloadId: string): FetchLike {
+    return checkedFetch(this.deps.fetchImpl, async (mark, signal) => {
+      const answer = await this.ask(
+        RELAY_MESSAGES.WorkerNextStopRequest,
+        { download_id: downloadId, mark },
+        NEXT_STOP_TIMEOUT_MS,
+        signal,
       );
+      return (answer.step as RedirectStep | undefined) ?? { kind: "none" };
     });
   }
 

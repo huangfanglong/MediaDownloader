@@ -11,11 +11,14 @@
  * must present the same cookie jar as the page. Host permissions cover these requests, so including
  * credentials does not introduce a CORS restriction. Stating the mode explicitly keeps a future
  * adapter change from silently reverting to anonymous requests.
+ *
+ * The one field the platform has no place for is `mark`, which goes into the URL's fragment.
  */
 import type { FetchLike } from "../transfer/fetch.js";
+import { withMark } from "../transfer/request-mark.js";
 
 export const fetchAdapter: FetchLike = async (url, init) =>
-  (await fetch(url, {
+  (await fetch(init?.mark === undefined ? url : withMark(url, init.mark), {
     credentials: "include",
     ...(init as RequestInit),
   })) as never;

@@ -26,6 +26,7 @@ export type RetryErrorKind =
   | "aborted"
   | "read"
   | "too_large"
+  | "refused"
   | "other";
 
 export interface RetryError {
@@ -79,6 +80,23 @@ export const tooLargeError = (message: string): RetryError => ({
   message,
 });
 
+/**
+ * The server sent the request on to an address the extension must not contact. Asking again, or
+ * through the page, would only lead back there.
+ */
+export const refusedError = (message: string): RetryError => ({
+  kind: "refused",
+  message,
+});
+
+/** Thrown by a fetch implementation instead of contacting a refused address. */
+export class RefusedAddressError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RefusedAddressError";
+  }
+}
+
 export const otherError = (message: string): RetryError => ({
   kind: "other",
   message,
@@ -95,12 +113,14 @@ export const otherError = (message: string): RetryError => ({
  *    timeout to return code 1003 and stops too (E11).
  *  - A body over the caller's ceiling (`too_large`) is the same size on every attempt; retrying
  *    would download up to the ceiling four more times and delay the failure the caller must show.
+ *  - A `refused` address is refused every time.
  */
 export function isTerminalRetryError(error: RetryError): boolean {
   if (
     error.kind === "aborted" ||
     error.kind === "timeout" ||
-    error.kind === "too_large"
+    error.kind === "too_large" ||
+    error.kind === "refused"
   )
     return true;
   return (

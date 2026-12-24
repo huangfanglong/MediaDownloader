@@ -350,6 +350,7 @@ export async function handleMediaStreamRequest(
     }
     return received;
   };
+  let isLost = false;
   try {
     let offset = 0;
     let total = 0;
@@ -371,7 +372,11 @@ export async function handleMediaStreamRequest(
       const response = await fetch(data.url, {
         credentials: "include",
         cache: "no-store",
+        redirect: "error",
         headers: { Range: `bytes=${offset}-${end}` },
+      }).catch((error: unknown) => {
+        isLost = true;
+        throw error;
       });
       // 416 means the previous chunk ended at the object size.
       if (response.status === 416 && offset > 0) break;
@@ -472,56 +477,65 @@ export async function handleMediaStreamRequest(
     await sendRelay({
       msg: {
         name: RELAY_MESSAGES.MediaStreamError,
-        data: { request_id: data.request_id, error: String(error) },
+        data: { request_id: data.request_id, error: String(error), ...(isLost ? { lost: true } : {}) },
       },
       channel: Channel.FromInjectedToService,
     });
   }
 }
 
+/** Why the page could not deliver something; `lost` when it got no answer it may read. */
+type PageFailure = { ok: false; error: string; lost?: true };
+
 /**
  * Fetch like the page's own requests. A public CDN usually answers with
  * `Access-Control-Allow-Origin: *`, which the browser rejects for credentialed requests, so try
  * the page's default (same-origin) credential mode first and fall back to cookies only when the
  * server explicitly asks for authentication.
+ *
+ * Neither request follows a redirect. To this script a refused one looks like any other failure, so
+ * the caller is told that an answer got lost: the service knows what became of the request.
  */
-async function fetchPageResource(href: string, signal: AbortSignal, range?: string): Promise<Response> {
-  // A simple `bytes=a-b` range is a CORS-safelisted header, so it does not add a preflight.
-  const headers = range === undefined ? {} : { headers: { Range: range } };
-  const first = await fetch(href, {
-    credentials: "same-origin",
-    cache: "no-store",
-    signal,
-    ...headers,
-  });
-  if (first.ok || (first.status !== 401 && first.status !== 403)) return first;
-  await first.body?.cancel?.().catch(() => undefined);
-  try {
-    return await fetch(href, {
-      credentials: "include",
+async function fetchPageResource(
+  href: string,
+  signal: AbortSignal,
+  range?: string,
+): Promise<{ response: Response } | PageFailure> {
+  const attempt = (credentials: RequestCredentials): Promise<Response> =>
+    fetch(href, {
+      credentials,
       cache: "no-store",
+      redirect: "error",
       signal,
-      ...headers,
+      // A simple `bytes=a-b` range is a CORS-safelisted header, so it does not add a preflight.
+      ...(range === undefined ? {} : { headers: { Range: range } }),
     });
+  let refusal: string | undefined;
+  try {
+    let response = await attempt("same-origin");
+    if (response.status === 401 || response.status === 403) {
+      refusal = `HTTP ${response.status}`;
+      await response.body?.cancel?.().catch(() => undefined);
+      response = await attempt("include");
+    }
+    return response.ok ? { response } : { ok: false, error: `HTTP ${response.status}` };
   } catch (error) {
-    // The anonymous response was readable, but the credentialed retry was blocked by CORS (a
-    // wildcard Access-Control-Allow-Origin cannot be used with cookies). Return the original
-    // rejection so callers report HTTP 401/403 instead of the opaque "Failed to fetch".
-    if (signal.aborted) throw error;
-    return first;
+    // When only the request with cookies got lost (a wildcard Access-Control-Allow-Origin cannot be
+    // used with them), the readable refusal says more than the opaque "Failed to fetch".
+    return { ok: false, error: refusal ?? String(error), ...(signal.aborted ? {} : { lost: true }) };
   }
 }
 
 /** Fetch a manifest text with the page's own credentials and CORS allowances. */
 export async function fetchPlaylistTextInPage(
   href: string,
-): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; text: string } | PageFailure> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
   try {
-    const response = await fetchPageResource(href, controller.signal);
-    if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
-    const bytes = await response.arrayBuffer();
+    const fetched = await fetchPageResource(href, controller.signal);
+    if (!("response" in fetched)) return fetched;
+    const bytes = await fetched.response.arrayBuffer();
     if (bytes.byteLength > 8 * 1024 * 1024) {
       return { ok: false, error: "manifest exceeds size limit" };
     }
@@ -576,12 +590,13 @@ async function readBodyWithin(response: Response, maxBytes: number): Promise<Uin
 export async function fetchBytesInPage(
   href: string,
   range?: string,
-): Promise<{ ok: true; base64: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; base64: string } | PageFailure> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
-    const response = await fetchPageResource(href, controller.signal, range);
-    if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
+    const fetched = await fetchPageResource(href, controller.signal, range);
+    if (!("response" in fetched)) return fetched;
+    const { response } = fetched;
     const body = await readBodyWithin(response, PAGE_SEGMENT_MAX_BYTES);
     if (body === undefined) return { ok: false, error: "segment exceeds size limit" };
     if (range === undefined) return { ok: true, base64: bytesToBase64(body) };

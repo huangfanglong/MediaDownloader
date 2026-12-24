@@ -232,6 +232,8 @@ async function fetchPagePreviewBlob(url: string): Promise<string | undefined> {
           const response = await fetch(targetUrl, {
             headers: { range: `bytes=0-${maxBytes - 1}` },
             credentials: "include",
+            // A preview is not worth being led somewhere nobody has checked.
+            redirect: "error",
           });
           if (!response.ok) return undefined;
           const reader = response.body?.getReader();

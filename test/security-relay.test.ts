@@ -147,7 +147,7 @@ describe("page-context relay (live YouTube 403 regression)", () => {
       );
       relayRequest = envelope?.msg.data as { request_id: string; url: string } | undefined;
     }
-    expect(relayRequest?.url).toBe(mediaUrl);
+    expect(relayRequest?.url.split("#")[0]).toBe(mediaUrl);
     const body = "relay-" + "z".repeat(2200);
     await gateway.deliverToService({
       msg: {

@@ -1,7 +1,7 @@
 import { DownloadWorker, type DownloadWorkerDeps } from "../../src/extension/download-worker.js";
 import type { DownloadPlan } from "../../src/core/types.js";
 import type { FetchLike, FetchResponseLike } from "../../src/transfer/fetch.js";
-import type { FfmpegJob, FfmpegRunnerLike } from "../../src/transfer/ffmpeg.js";
+import type { FfmpegJob, FfmpegRunnerLike, MediaFacts } from "../../src/transfer/ffmpeg.js";
 import { FakeChannelHub } from "./service-harness.js";
 import { createFakeOpfs } from "./transfer-fakes.js";
 
@@ -68,8 +68,8 @@ export function makeWorker(fetchImpl: FetchLike, deps: Partial<DownloadWorkerDep
 export function fakeFfmpeg(
   options: {
     duration?: number;
-    /** The file has subtitles or attachments. */
-    extras?: boolean;
+    /** What the file has besides video and audio; undefined makes it unreadable to `inspect`. */
+    extras?: Partial<Pick<MediaFacts, "subtitles" | "attachments">> | undefined;
     fail?: (job: FfmpegJob) => boolean;
     run?: (job: FfmpegJob) => Promise<void>;
   } = {},
@@ -78,7 +78,10 @@ export function fakeFfmpeg(
   return {
     jobs,
     run: async () => new Uint8Array(2000),
-    inspect: async () => ({ duration: options.duration, hasExtras: options.extras === true }),
+    inspect: async () =>
+      "extras" in options && options.extras === undefined
+        ? undefined
+        : { duration: options.duration, subtitles: false, attachments: false, ...options.extras },
     runToStaging: async (job, target) => {
       jobs.push(job);
       await options.run?.(job);

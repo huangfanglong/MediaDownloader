@@ -36,8 +36,11 @@ export class FakeChannelHub {
 export interface FakeGateway extends BrowserGateway {
   triggerResponseStarted(details: Record<string, unknown>): Promise<void>;
   triggerSendHeaders(details: Record<string, unknown>): void;
-  /** What the browser reports when a server redirects one of the extension's own requests. */
-  triggerOwnRedirect(url: string, redirectUrl: string): void;
+  /**
+   * What the browser reports about a request that was redirected (with a target) or failed. `url`
+   * carries the request's mark; `tabId` is that of the page for a request made there.
+   */
+  triggerRedirectOrError(url: string, redirectUrl?: string, tabId?: number): void;
   deliverToService(
     envelope: Envelope,
     sender?: { tab?: { id?: number }; frameId?: number; url?: string },
@@ -169,7 +172,7 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
         responseStartedHandler = handler as unknown as (details: Record<string, unknown>) => void;
         return () => undefined;
       },
-      onBeforeRedirect: (handler) => {
+      onRedirectOrError: (handler) => {
         redirectHandler = handler as unknown as (details: Record<string, unknown>) => void;
         return () => undefined;
       },
@@ -274,8 +277,14 @@ export function createFakeGateway(tabUrl: string, _fetchMap: Map<string, Uint8Ar
     triggerSendHeaders: (details) => {
       sendHeadersHandler?.(details);
     },
-    triggerOwnRedirect: (url, redirectUrl) => {
-      redirectHandler?.({ url, redirectUrl, tabId: -1, initiator: "chrome-extension://fake", type: "xmlhttprequest" });
+    triggerRedirectOrError: (url, redirectUrl, tabId = -1) => {
+      redirectHandler?.({
+        url,
+        tabId,
+        initiator: tabId === -1 ? "chrome-extension://fake" : new URL(tabUrl).origin,
+        type: "xmlhttprequest",
+        ...(redirectUrl === undefined ? {} : { redirectUrl }),
+      });
     },
     triggerContextMenuClick: async (info, tab) => {
       for (const handler of menuClickHandlers) handler({ menuItemId: info.menuItemId }, tab);

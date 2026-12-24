@@ -73,6 +73,9 @@ export const RELAY_MESSAGES = {
   WorkerFetchTextResult: "fetch_text_result",
   WorkerFetchBytesRequest: "fetch_bytes_request",
   WorkerFetchBytesResult: "fetch_bytes_result",
+  /** Worker asks the service why a request of its own failed, in case it was redirected. */
+  WorkerNextStopRequest: "next_stop_request",
+  WorkerNextStopResult: "next_stop_result",
   /** Service → content script request to fetch a manifest with page credentials. */
   MediaPlaylistRequest: "media_playlist_request",
   /** Service → content script request to fetch a media segment with page credentials. */

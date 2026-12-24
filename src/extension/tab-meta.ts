@@ -23,6 +23,16 @@ export function renameTabMeta(meta: TabMeta, previous: PersistentSettings, next:
   return true;
 }
 
+/**
+ * Details that were collected again, on top of what is known already. A page that could not be asked
+ * (it crashed, is frozen or shows an error) comes back without a title or element text, and that
+ * says nothing against the ones it gave before.
+ */
+export function refreshedTabMeta(known: TabMeta, fresh: TabMeta): TabMeta {
+  const selector = fresh.smartnaming_rule.selector ?? known.smartnaming_rule.selector;
+  return { ...known, ...fresh, smartnaming_rule: { ...fresh.smartnaming_rule, selector } };
+}
+
 /** Capture page title/thumbnail and the smart-naming rule for a tab; undefined when it is gone. */
 export async function collectTabMeta(
   gateway: Pick<BrowserGateway, "tabs" | "scripting">,

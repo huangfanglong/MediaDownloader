@@ -21,6 +21,8 @@ import {
   abortedError,
   otherError,
   readError,
+  refusedError,
+  RefusedAddressError,
   timeoutError,
   tooLargeError,
   type RetryError,
@@ -237,7 +239,10 @@ export interface BuildDnrRuleInput {
   id: number;
   /** Request directory/prefix. A trailing `*` is appended unless already present. */
   dir?: string;
-  /** Preferred: exact request URL, escaped into a DNR regexFilter (no wildcard injection). */
+  /**
+   * Preferred: exact request URL, escaped into a DNR regexFilter (no wildcard injection). Matches
+   * with any fragment, because that is where a request of ours carries its mark.
+   */
   exactUrl?: string;
   /** Origin-wide scope for one media host, e.g. every manifest and segment on that host. */
   origin?: string;
@@ -326,7 +331,7 @@ export function buildDnrRule(input: BuildDnrRuleInput): DnrRule {
   };
   const condition: DnrRule["condition"] =
     input.exactUrl !== undefined
-      ? { regexFilter: `^${escapeDnrRegex(input.exactUrl)}$`, resourceTypes, ...scope }
+      ? { regexFilter: `^${escapeDnrRegex(input.exactUrl)}(?:#|$)`, resourceTypes, ...scope }
       : input.origin !== undefined
         ? { regexFilter: `^${escapeDnrRegex(input.origin)}(?:/|$)`, resourceTypes, ...scope }
         : { urlFilter: urlFilterFor(input.dir ?? ""), resourceTypes, ...scope };
@@ -366,6 +371,8 @@ export interface FetchInitLike {
   redirect?: RequestRedirect;
   /** Value for the `Range` request header, e.g. `bytes=0-1023` (E16, `Ft`). */
   range?: string;
+  /** Identifies this one request in web request events (see request-mark.ts). */
+  mark?: string;
 }
 
 export type FetchLike = (
@@ -516,6 +523,7 @@ async function fetchBytesAttempt(
     response = await fetchImpl(url, requestInit);
   } catch (error) {
     if (isAbortError(error)) return err(abortedError());
+    if (error instanceof RefusedAddressError) return err(refusedError(error.message));
     return err(
       otherError(error instanceof Error ? error.message : String(error)),
     );

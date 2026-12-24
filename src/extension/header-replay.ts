@@ -243,7 +243,23 @@ export class HeaderReplay {
       );
     }
 
-    const replayedHeaderCount = replayedNames.size;
+    return this.install(rules, plan.url.hostname, [...replayedNames]);
+  }
+
+  /**
+   * Cover one more host of a running download: a server redirected a request there. The browser
+   * would send the page's headers along, so a request made in its place has to carry them, too.
+   */
+  async extend(target: URL, pageUrl: string | undefined): Promise<number[]> {
+    if (/(^|\.)googlevideo\.com$/iu.test(target.hostname)) return [];
+    const headers = pageContextHeaders(target, pageUrl);
+    if (headers.keys().next().done === true) return [];
+    const scope = this.extensionId === undefined ? {} : { initiatorDomain: this.extensionId };
+    const rule = buildDnrRule({ ...scope, id: this.newRuleId([]), origin: target.origin, headers });
+    return this.install([rule], target.hostname, [...headers.keys()]);
+  }
+
+  private async install(rules: DnrRule[], host: string, names: string[]): Promise<number[]> {
     if (rules.length === 0) return [];
     if (this.activeRuleIds.size + rules.length > MAX_ACTIVE_DNR_RULES) {
       console.warn("[media-downloader] DNR rule budget exhausted; skipping header replay");
@@ -252,15 +268,7 @@ export class HeaderReplay {
     try {
       await this.network.updateSessionRules({ addRules: rules });
       for (const rule of rules) this.activeRuleIds.add(rule.id);
-      console.info(
-        "[media-downloader] replayed",
-        replayedHeaderCount,
-        "request headers for",
-        plan.url.hostname,
-        "[",
-        [...replayedNames].join(","),
-        "]",
-      );
+      console.info("[media-downloader] replayed", names.length, "request headers for", host, "[", names.join(","), "]");
       return rules.map((rule) => rule.id);
     } catch (error) {
       console.warn("[media-downloader] header replay failed", error);

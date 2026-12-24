@@ -43,7 +43,9 @@ import { buildPlan } from "../plan/build.js";
 import { applyOutputFormat, normalizeOutputFormat, type OutputFormat } from "../plan/output-format.js";
 import { fetchBytes, type FetchLike } from "../transfer/fetch.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
+import type { RedirectStep } from "../transfer/checked-fetch.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import { markOf } from "../transfer/request-mark.js";
 import { isRangeBoundCdn } from "../transfer/ranged.js";
 import {
   isSafeManifestUrl,
@@ -67,7 +69,7 @@ import { composeContextMenuItems, MEDIA_MENU_PREFIX, type ContextMenuItem } from
 import type { BadgeCounts } from "./badge.js";
 import { BrowserSaver } from "./browser-save.js";
 import { PageContext } from "./page-context.js";
-import { MAX_REDIRECTS, Redirects } from "./redirects.js";
+import { Redirects } from "./redirects.js";
 import { validateDownloadPlan } from "./plan-validation.js";
 import {
   applyDownloadProgress,
@@ -83,7 +85,7 @@ import {
 } from "./session-state.js";
 import { reportFinished } from "./download-report.js";
 import { applySettingsCommand, decodeMaybe } from "./settings-commands.js";
-import { collectTabMeta, renameTabMeta } from "./tab-meta.js";
+import { collectTabMeta, refreshedTabMeta, renameTabMeta } from "./tab-meta.js";
 import { TabPreviews } from "./tab-previews.js";
 import { Toolbar } from "./toolbar.js";
 import { createWorkerChannel, WorkerClient, workerErrorMessage } from "./worker-client.js";
@@ -168,6 +170,8 @@ export class MediaDownloaderService {
    * stages here rather than in the download worker, which has its own abort message).
    */
   private readonly transferAborts = new Map<string, AbortController>();
+  /** Give a running transfer's requests to a further host the page's headers, too. */
+  private readonly headerHosts = new Map<string, (url: URL) => Promise<void>>();
   /** Re-arms the transfer's silence window; driven by raw progress reports (onProgress). */
   private readonly transferTouches = new Map<string, () => void>();
   /** Keeps the MV3 worker alive while transfers run (review 4.2). */
@@ -215,6 +219,7 @@ export class MediaDownloaderService {
     this.toolbar = new Toolbar(this.gateway, () => this.contextMenuItems());
     this.pageContext = new PageContext({
       gateway: this.gateway,
+      redirects: this.redirects,
       entryFor: (downloadId) => this.session.downloading.get(downloadId),
     });
     this.queue =
@@ -239,11 +244,13 @@ export class MediaDownloaderService {
         onFetchText: (request) => this.pageContext.fetchText(request.download_id, request.url),
         onFetchBytes: (request) =>
           this.pageContext.fetchBytes(request.download_id, request.url, request.range),
+        onNextStop: (request) => this.nextStop(request.download_id, request.mark),
       });
     this.relay = new WorkerRelay({
       runtime: this.gateway.runtime,
       worker: this.worker,
       fetchImpl: this.fetchImpl,
+      redirects: this.redirects,
       onProgress: (downloadId, progress) => this.onProgress(downloadId, progress),
     });
     this.refreshRemoteRuleset = options.refreshRemoteRuleset === true;
@@ -528,6 +535,7 @@ export class MediaDownloaderService {
     register(
       "onSendHeaders",
         (details) => {
+          if (markOf(details.url) !== undefined) return; // one of our own requests, not the page's
           this.engine.onSendHeaders({
             requestId: details.requestId,
             url: details.url,
@@ -555,6 +563,7 @@ export class MediaDownloaderService {
     register(
       "onResponseStarted",
         (details) => {
+          if (markOf(details.url) !== undefined) return;
           const url = safeUrl(details.url);
           if (url !== undefined) this.rememberObservedRequest(details.tabId, url);
           void this.handleResponse(details);
@@ -562,7 +571,7 @@ export class MediaDownloaderService {
         responseExtra,
       );
     this.disposers.push(
-      this.gateway.webRequest.onBeforeRedirect((details) => this.redirects.note(details), {
+      this.gateway.webRequest.onRedirectOrError((details) => this.redirects.note(details), {
         urls: ["<all_urls>"],
         types: ["xmlhttprequest"],
       }),
@@ -1097,7 +1106,7 @@ export class MediaDownloaderService {
         // Read the entry now: every refresh of the tab's media replaces it.
         const entry = this.session.discovered.get(tabId);
         if (meta === undefined || entry?.meta === undefined) return;
-        entry.meta = meta;
+        entry.meta = refreshedTabMeta(entry.meta, meta);
         await this.publish();
       }),
     );
@@ -1320,7 +1329,7 @@ export class MediaDownloaderService {
     meta: TabMeta,
     signal: AbortSignal,
   ): Promise<Result<TransferOutcome, string>> {
-    const first = await this.attemptAcrossRedirects(plan, media, meta, signal);
+    const first = await this.executeDownloadAttempt(plan, media, meta, signal);
     if (signal.aborted || first.tag === "Ok" || !/\bhttp 429\b/u.test(first.error)) return first;
 
     // A direct 429 can mean that page playback already holds the server's sole connection.
@@ -1328,28 +1337,9 @@ export class MediaDownloaderService {
     const released = await this.coordinateDirectPlayback(plan, meta.tab_id, "release");
     if (released === 0) return first;
     try {
-      return await this.attemptAcrossRedirects(plan, media, meta, signal);
+      return await this.executeDownloadAttempt(plan, media, meta, signal);
     } finally {
       await this.coordinateDirectPlayback(plan, meta.tab_id, "restore");
-    }
-  }
-
-  /** Run an attempt, and repeat it at the next address for as long as servers redirect it. */
-  private async attemptAcrossRedirects(
-    plan: DownloadPlan,
-    media: MediaItem,
-    meta: TabMeta,
-    signal: AbortSignal,
-  ): Promise<Result<TransferOutcome, string>> {
-    let current = plan;
-    for (let hop = 0; ; hop += 1) {
-      const result = await this.executeDownloadAttempt(current, media, meta, signal);
-      if (result.tag === "Ok" || signal.aborted) return result;
-      const step = await this.redirects.after(current);
-      if (step.kind === "none") return result;
-      if (step.kind === "refused") return { tag: "Err", error: step.error };
-      if (hop >= MAX_REDIRECTS) return { tag: "Err", error: "The server redirected too many times" };
-      current = step.plan;
     }
   }
 
@@ -1389,6 +1379,17 @@ export class MediaDownloaderService {
       ...(meta.tab_id !== undefined ? { tabId: meta.tab_id } : {}),
       ...(media.initiator !== undefined ? { initiator: media.initiator.origin } : {}),
       ...(pageUrl !== undefined ? { pageUrl } : {}),
+    });
+    /** Hosts whose requests carry the page's headers, or will once the promise settles. */
+    const dressed = new Map([plan.url, plan.url_audio].flatMap((url) => (url ? [[url.origin, Promise.resolve()]] : [])));
+    this.headerHosts.set(plan.download_id, async (url) => {
+      if (!dressed.has(url.origin)) {
+        dressed.set(
+          url.origin,
+          this.headerReplay.extend(url, pageUrl).then((ids) => void ruleIds.push(...ids)),
+        );
+      }
+      await dressed.get(url.origin);
     });
     let failure: string | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -1444,6 +1445,8 @@ export class MediaDownloaderService {
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
       this.transferTouches.delete(plan.download_id);
+      this.headerHosts.delete(plan.download_id);
+      await Promise.all(dressed.values());
       await this.headerReplay.remove(ruleIds);
     }
 
@@ -1511,6 +1514,13 @@ export class MediaDownloaderService {
     if (isErr(saved)) return { tag: "Err", error: saved.error.message ?? "download failed" };
     if (this.userCancelled.has(plan.download_id)) return abortedOutcome();
     return { tag: "Ok", value: { ...outcome, ...saved.value } };
+  }
+
+  /** Tell the worker where its redirected request may go on, ready to be requested. */
+  private async nextStop(downloadId: string, mark: string): Promise<RedirectStep> {
+    const step = await this.redirects.next(mark);
+    if (step.kind === "next") await this.headerHosts.get(downloadId)?.(new URL(step.url));
+    return step;
   }
 
   /** Remember a URL the browser actually requested in a tab (bounded, per-tab). */

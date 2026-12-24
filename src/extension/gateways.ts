@@ -110,9 +110,12 @@ export interface WebRequestGateway {
     filter: WebRequestFilter,
     extra: string[],
   ): () => void;
-  /** A server answered with a redirect; also reported when the request does not follow it. */
-  onBeforeRedirect(
-    handler: (details: WebRequestDetails & { redirectUrl: string }) => void,
+  /**
+   * A request was redirected (with `redirectUrl`, also when it does not follow) or failed. A refused
+   * redirect is reported first as the one and then as the other.
+   */
+  onRedirectOrError(
+    handler: (details: WebRequestDetails & { redirectUrl?: string }) => void,
     filter: WebRequestFilter,
   ): () => void;
 }

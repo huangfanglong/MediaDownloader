@@ -10,17 +10,21 @@ import { IN_PROGRESS_PERCENT_MAX, percentFromBytes } from "../core/progress.js";
 import type { Result } from "../core/option.js";
 import { Channel } from "../protocol/channels.js";
 import { RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
+import { checkedFetch, MAX_REDIRECTS, TOO_MANY_REDIRECTS } from "../transfer/checked-fetch.js";
 import { fetchBytes, headersForPlan, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
 import { checkRangeResponse } from "../transfer/range-integrity.js";
 import { declaredSize } from "../transfer/ranged.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import { markOf } from "../transfer/request-mark.js";
 import type { BrowserGateway, Envelope } from "./gateways.js";
+import type { Redirects } from "./redirects.js";
 import { workerErrorMessage, type WorkerClient } from "./worker-client.js";
 
 export interface WorkerRelayDeps {
   runtime: Pick<BrowserGateway["runtime"], "sendToTab">;
   worker: WorkerClient;
   fetchImpl: FetchLike;
+  redirects: Pick<Redirects, "addressForPage" | "next">;
   onProgress: (downloadId: string, progress: DownloadProgress) => void;
 }
 
@@ -34,12 +38,17 @@ const RELAY_STREAM_MESSAGES: ReadonlySet<string> = new Set([
 export const isRelayStreamMessage = (name: string | undefined): boolean =>
   name !== undefined && RELAY_STREAM_MESSAGES.has(name);
 
+interface PageRequest {
+  downloadId: string;
+  tabId?: number;
+  frameId?: number;
+  /** The page got no readable answer. A refused redirect looks like that from there. */
+  isLost?: boolean;
+}
+
 export class WorkerRelay {
   /** Page request id -> the download it feeds and the frame that may feed it. */
-  private readonly requests = new Map<
-    string,
-    { downloadId: string; tabId?: number; frameId?: number }
-  >();
+  private readonly requests = new Map<string, PageRequest>();
 
   constructor(private readonly deps: WorkerRelayDeps) {}
 
@@ -49,7 +58,7 @@ export class WorkerRelay {
    */
   accept(envelope: Envelope, sender: { tab?: { id?: number }; frameId?: number }): boolean {
     const payload = envelope.msg.data as
-      | { request_id?: unknown; data?: unknown; total?: unknown; error?: unknown }
+      | { request_id?: unknown; data?: unknown; total?: unknown; error?: unknown; lost?: unknown }
       | undefined;
     if (typeof payload?.request_id !== "string") return false;
     const request = this.requests.get(payload.request_id);
@@ -77,6 +86,7 @@ export class WorkerRelay {
         return true;
       case RELAY_MESSAGES.MediaStreamError:
         console.warn("[media-downloader] page relay failed", payload.error);
+        request.isLost = payload.lost === true;
         this.requests.delete(payload.request_id);
         worker.abortRelay(request.downloadId);
         return true;
@@ -97,6 +107,9 @@ export class WorkerRelay {
   /**
    * Ask the content script to fetch the media in the page context and stream it to the worker.
    * Used when the CDN rejects extension-initiated requests (live YouTube 403).
+   *
+   * The page does not follow redirects by itself. Each stop is a relay of its own, started once the
+   * address has been checked.
    */
   async fetchInPage(
     plan: DownloadPlan,
@@ -106,12 +119,29 @@ export class WorkerRelay {
     if (!isPageRelayEligible(plan)) {
       return { tag: "Err", error: "page relay supports only single-source progressive downloads" };
     }
+    let { url } = plan;
+    for (let hop = 0; ; hop += 1) {
+      const address = this.deps.redirects.addressForPage(url);
+      const request: PageRequest = { downloadId: plan.download_id, tabId, frameId };
+      const relayed = await this.relayOnce(plan, address, request, tabId, frameId);
+      if (relayed.tag === "Ok" || request.isLost !== true) return relayed;
+      const step = await this.deps.redirects.next(markOf(address));
+      if (step.kind === "none") return relayed;
+      if (step.kind === "refused") return { tag: "Err", error: step.error };
+      if (hop >= MAX_REDIRECTS) return { tag: "Err", error: TOO_MANY_REDIRECTS };
+      url = new URL(step.url);
+    }
+  }
+
+  private async relayOnce(
+    plan: DownloadPlan,
+    address: string,
+    request: PageRequest,
+    tabId: number,
+    frameId: number,
+  ): Promise<Result<TransferOutcome, string>> {
     const requestId = crypto.randomUUID();
-    this.requests.set(requestId, {
-      downloadId: plan.download_id,
-      tabId,
-      frameId,
-    });
+    this.requests.set(requestId, request);
     let completion: Promise<TransferOutcome>;
     try {
       completion = (
@@ -136,7 +166,7 @@ export class WorkerRelay {
         {
           msg: {
             name: RELAY_MESSAGES.MediaStreamRequest,
-            data: { request_id: requestId, url: plan.url.href },
+            data: { request_id: requestId, url: address },
           },
           channel: Channel.FromServiceToInjected,
         },
@@ -145,8 +175,12 @@ export class WorkerRelay {
       const outcome = await completion;
       return { tag: "Ok", value: outcome };
     } catch (error) {
-      this.deps.worker.cancel(plan.download_id);
-      this.deps.worker.abortRelay(plan.download_id);
+      // A lost request has closed its relay already. Closing it again would reach the worker late
+      // and end the relay of the next stop instead.
+      if (request.isLost !== true) {
+        this.deps.worker.cancel(plan.download_id);
+        this.deps.worker.abortRelay(plan.download_id);
+      }
       return { tag: "Err", error: workerErrorMessage(error) };
     } finally {
       clearTimeout(timer);
@@ -185,6 +219,7 @@ export class WorkerRelay {
         ? plan.headers_origin
         : plan.url.origin;
     const scopedHeaders = scopedHeadersFor(plan.url.href, captureOrigin, headersForPlan(plan.headers));
+    const fetchImpl = checkedFetch(this.deps.fetchImpl, (mark) => this.deps.redirects.next(mark));
     let offset = 0;
     let finished = false;
     try {
@@ -193,7 +228,7 @@ export class WorkerRelay {
         if (total !== undefined && offset >= total) break;
         const end = offset + chunkSize - 1;
         const fetched = await fetchBytes(
-          this.deps.fetchImpl,
+          fetchImpl,
           plan.url.href,
           { headers: scopedHeaders, range: `bytes=${offset}-${end}` },
           // A later chunk can never legitimately exceed the requested range, so cap what is read

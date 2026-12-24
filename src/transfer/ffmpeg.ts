@@ -62,8 +62,9 @@ export class FfmpegAbortedError extends Error {
 export interface MediaFacts {
   /** Playing time in seconds, when the container states one. */
   duration?: number;
-  /** It carries subtitles or attachments (fonts, covers) besides video and audio. */
-  hasExtras: boolean;
+  subtitles: boolean;
+  /** Files stored alongside the media, such as fonts or a cover. */
+  attachments: boolean;
 }
 
 /** Injectable seam so the download worker can be unit-tested without WASM. */
@@ -153,15 +154,20 @@ export type ExtraStreams = "copy" | "convert" | "drop";
 /** The one text subtitle format every player of a container understands. */
 const TEXT_SUBTITLES = { mp4: "mov_text", mkv: "srt", webm: "webvtt" } as const;
 
+/** Which extra streams are still there after a conversion. Only Matroska can hold attached files. */
+export const keptExtras = (
+  container: Exclude<FfmpegContainer, "mp3">,
+  extras: ExtraStreams,
+): Pick<MediaFacts, "subtitles" | "attachments"> => ({
+  subtitles: extras !== "drop",
+  attachments: extras !== "drop" && container === "mkv",
+});
+
 function extraStreamArgs(container: Exclude<FfmpegContainer, "mp3">, extras: ExtraStreams): string[] {
-  if (extras === "drop") return [];
+  const kept = keptExtras(container, extras);
   return [
-    "-map",
-    "0:s?",
-    "-c:s",
-    extras === "copy" ? "copy" : TEXT_SUBTITLES[container],
-    // Only Matroska can hold attached files.
-    ...(container === "mkv" ? ["-map", "0:t?", "-c:t", "copy"] : []),
+    ...(kept.subtitles ? ["-map", "0:s?", "-c:s", extras === "copy" ? "copy" : TEXT_SUBTITLES[container]] : []),
+    ...(kept.attachments ? ["-map", "0:t?", "-c:t", "copy"] : []),
   ];
 }
 
@@ -303,10 +309,14 @@ export class FfmpegRunner implements FfmpegRunnerLike {
       const seconds = Number.parseFloat(/^duration=(.+)$/mu.exec(text)?.[1] ?? "");
       return {
         ...(Number.isFinite(seconds) && seconds > 0 ? { duration: seconds } : {}),
-        hasExtras: /^codec_type=(?:subtitle|attachment)$/mu.test(text),
+        subtitles: /^codec_type=subtitle$/mu.test(text),
+        attachments: /^codec_type=attachment$/mu.test(text),
       };
     } catch {
-      return undefined; // callers treat what they do not know as the less convenient case
+      // Callers treat what they do not know as the less convenient case. The core may have trapped,
+      // and the job that follows must not inherit it.
+      this.discardInstance();
+      return undefined;
     } finally {
       await ffmpeg.deleteFile(report).catch(() => undefined);
       await ffmpeg.unmount(mountPoint).catch(() => undefined);

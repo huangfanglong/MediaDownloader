@@ -549,6 +549,20 @@ describe("site-shaped hint extraction (player JSON / inline JSON / resources)", 
     expect(hls).toMatchObject({ rendered_width: 1280, rendered_height: 720 });
   });
 
+  it("asks no private address on behalf of a manifest, neither named there nor by a redirect", async () => {
+    const probe = async (name: string, segment: string): Promise<Array<[string, string | undefined]>> => {
+      const asked: Array<[string, string | undefined]> = [];
+      const fetchImpl = (async (input: string, init?: RequestInit) => {
+        asked.push([input, init?.redirect]);
+        return new Response(input.endsWith(".m3u8") ? `#EXTM3U\n#EXTINF:6,\n${segment}\n#EXT-X-ENDLIST` : "x", { status: 200 });
+      }) as unknown as typeof fetch;
+      await collectHintsForPage("https://site.test/watch", document, [`https://site.test/${name}.m3u8`], fetchImpl);
+      return asked.slice(1);
+    };
+    expect(await probe("bait", "http://192.168.0.1/admin.ts")).toEqual([]);
+    expect(await probe("fine", "https://cdn.test/s0.ts")).toEqual([["https://cdn.test/s0.ts", "error"]]);
+  });
+
   it("uses the resource timeline to catch manifests fetched by JS", () => {
     document.head.innerHTML = "";
     document.body.innerHTML = "";

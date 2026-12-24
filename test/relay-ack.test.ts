@@ -169,7 +169,7 @@ describe("page relay end to end", () => {
         (candidate) => candidate.msg.name === RELAY_MESSAGES.MediaStreamRequest,
       )?.msg.data as { request_id: string; url: string } | undefined;
     }
-    expect(relayRequest?.url).toBe(mediaUrl);
+    expect(relayRequest?.url.split("#")[0]).toBe(mediaUrl);
     return relayRequest as { request_id: string; url: string };
   }
 
@@ -278,7 +278,7 @@ describe("page relay end to end", () => {
         (candidate) => candidate.msg.name === RELAY_MESSAGES.MediaStreamRequest,
       )?.msg.data as { request_id: string; url: string } | undefined;
     }
-    expect(relayRequest?.url).toBe(mediaUrl);
+    expect(relayRequest?.url.split("#")[0]).toBe(mediaUrl);
     expect(tabOptions.at(-1)?.frameId).toBe(5);
     const data = Buffer.from(new Uint8Array(12).fill(1)).toString("base64");
     await harness.gateway.deliverToService(chunkEnvelope(relayRequest?.request_id as string, data), {

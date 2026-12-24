@@ -41,6 +41,13 @@ describe("service worker fetch adapter", () => {
     expect(new Headers(requestInit.headers).get("referer")).toBe("https://site.test/watch");
   });
 
+  it("puts the mark of a request where only the browser sees it", async () => {
+    const platformFetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response("payload"));
+    vi.stubGlobal("fetch", platformFetch);
+    await fetchAdapter("https://cdn.test/file.mp4#t=10", { mark: "md-1" });
+    expect(platformFetch.mock.calls[0]?.[0]).toBe("https://cdn.test/file.mp4#md-1");
+  });
+
   it("sends the cookie jar by default for cookie-protected media hosts", async () => {
     const platformFetch = vi.fn(
       async (_url: string, _init?: RequestInit) => new Response("payload"),

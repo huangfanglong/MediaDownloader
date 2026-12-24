@@ -273,8 +273,8 @@ export type IncompleteReason =
   | { kind: "missing_segments"; missing: number; total: number; seconds?: number }
   /** A live stream: only the window it listed at that moment was saved. */
   | { kind: "live_window"; seconds?: number }
-  /** The chosen format could not store the subtitles or attachments of the source. */
-  | { kind: "dropped_streams" };
+  /** The saved format has no place for these streams of the source; empty when it is not known which. */
+  | { kind: "dropped_streams"; streams: ReadonlyArray<"subtitles" | "attachments"> };
 
 /** Output of one transfer, as returned by the worker to the service worker. */
 export interface TransferOutcome {
@@ -284,8 +284,8 @@ export interface TransferOutcome {
   ending_reason?: EndingReason;
   /** Final container extension actually produced by the worker (may differ from the plan when a remuxer is unavailable). */
   output_extension?: string;
-  /** Set when the saved file does not contain the whole media. */
-  incomplete?: IncompleteReason;
+  /** Set when the saved file does not contain the whole media; at most one reason of each kind. */
+  incomplete?: IncompleteReason[];
   /** OPFS file name of the assembled output (removed after saving). */
   internal_filename?: string;
   /** Blob URL handed to chrome.downloads. */

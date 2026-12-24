@@ -3,6 +3,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PageContext } from "../src/extension/page-context.js";
+import { Redirects } from "../src/extension/redirects.js";
 import type { DownloadingEntry } from "../src/extension/session-state.js";
 import { WorkerClient } from "../src/extension/worker-client.js";
 import type { CorsResponseRule } from "../src/transfer/fetch.js";
@@ -16,7 +17,11 @@ function build() {
   const rules: CorsResponseRule[] = [];
   const removed: number[] = [];
   const sent: Array<{ tabId: number; data: unknown }> = [];
+  const redirects = new Redirects("chrome-extension://fake");
+  /** What the page answers; by default it always succeeds. */
+  const page = { answer: (_url: string): object => ({ ok: true, base64: "AAAA", text: "#EXTM3U" }) };
   const context = new PageContext({
+    redirects,
     entryFor: (id) =>
       id === "d1"
         ? ({
@@ -35,12 +40,12 @@ function build() {
       runtime: {
         sendToTab: vi.fn(async (tabId: number, envelope: { msg: { data: unknown } }) => {
           sent.push({ tabId, data: envelope.msg.data });
-          return { ok: true, base64: "AAAA" };
+          return page.answer((envelope.msg.data as { url: string }).url);
         }),
       },
     } as never,
   });
-  return { context, rules, removed, sent };
+  return { context, rules, removed, sent, redirects, page };
 }
 
 /** The addresses a rule applies to, the way the browser matches them. */
@@ -78,6 +83,52 @@ describe("page-context requests", () => {
     expect(sent).toEqual([]);
   });
 
+  it("go from stop to stop, each checked, marked and readable on its own", async () => {
+    const { context, rules, removed, sent, redirects, page } = build();
+    const hops: Record<string, string> = {
+      "https://cdn.test/show/s1.ts": "https://edge.test/s1.ts",
+      "https://edge.test/s1.ts": "https://store.test/s1.ts",
+    };
+    page.answer = (address) => {
+      const target = hops[address.split("#")[0] ?? ""];
+      if (target === undefined) return { ok: true, base64: "BBBB" };
+      redirects.note({ url: address, tabId: 7, initiator: "https://site.test", redirectUrl: target });
+      return { ok: false, error: "TypeError: Failed to fetch", lost: true };
+    };
+    expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toBe("BBBB");
+    const asked = sent.map((request) => (request.data as { url: string }).url);
+    expect(asked.map((url) => url.split("#")[0])).toEqual([...Object.keys(hops), "https://store.test/s1.ts"]);
+    // One rule per stop, for exactly that request, and none left over.
+    expect(rules.map((rule, index) => asked.map((url) => matches(rule, url)).indexOf(true) === index)).toEqual([true, true, true]);
+    expect(removed).toEqual(rules.map((rule) => rule.id));
+  });
+
+  it("stop before an address in the private network, wherever it comes up", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { context, sent, redirects, page } = build();
+    page.answer = (address) => {
+      redirects.note({ url: address, tabId: 7, initiator: "https://site.test", redirectUrl: "http://192.168.0.1/admin" });
+      return { ok: false, error: "HTTP 403", lost: true };
+    };
+    expect(await context.fetchText("d1", "https://cdn.test/show/index.m3u8")).toBeUndefined();
+    expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toBeUndefined();
+    expect(sent).toHaveLength(2);
+    expect(JSON.stringify(sent)).not.toContain("192.168");
+  });
+
+  it("report where a manifest came from in the end", async () => {
+    const { context, redirects, page } = build();
+    page.answer = (address) => {
+      if (address.startsWith("https://edge.test/")) return { ok: true, text: "#EXTM3U" };
+      redirects.note({ url: address, tabId: 7, initiator: "https://site.test", redirectUrl: "https://edge.test/7/index.m3u8" });
+      return { ok: false, error: "TypeError: Failed to fetch", lost: true };
+    };
+    expect(await context.fetchText("d1", "https://cdn.test/show/index.m3u8")).toEqual({
+      text: "#EXTM3U",
+      url: "https://edge.test/7/index.m3u8",
+    });
+  });
+
   it("finish a stream whose master, playlist and segments live on three hosts", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:three-hosts");
     vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -93,6 +144,7 @@ describe("page-context requests", () => {
     worker.start();
     let active: CorsResponseRule[] = [];
     const context = new PageContext({
+      redirects: new Redirects("chrome-extension://fake"),
       entryFor: () => ({ download_args: plan, media: { initiator: new URL("https://site.test/watch") }, meta: { tab_id: 7 } }) as never,
       gateway: {
         network: {

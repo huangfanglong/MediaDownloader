@@ -1,97 +1,98 @@
 /**
- * Following redirects one checked step at a time.
- *
- * `fetch` can follow a redirect or refuse it, but it never says where a refused one pointed to. Left
- * to follow by itself, the browser contacts every stop on the way - a router on the user's network
- * included - before the extension can object. The browser does report the target of a refused
- * redirect as a web request event, so downloads refuse all of them and the service decides about
- * each next address before it is requested.
+ * The service's knowledge about failed requests of this extension: where a server wanted to send
+ * them, and whether that address may be contacted (see transfer/checked-fetch.ts).
  */
-import type { DownloadPlan } from "../core/types.js";
-import { TransferStrategy } from "../core/types.js";
-import { headersForPlan } from "../transfer/fetch.js";
+import type { RedirectStep } from "../transfer/checked-fetch.js";
+import { markOf, newRequestMark, withMark, withoutFragment } from "../transfer/request-mark.js";
 import { isSafeManifestChildUrl } from "../transfer/url-safety.js";
-import { BoundedCache } from "./bounded-cache.js";
 
-/** Stops one download may be sent through; browsers give up at 20. */
-export const MAX_REDIRECTS = 10;
+/** The part of a web request event that matters here; `redirectUrl` only when it is a redirect. */
+export interface FailedRequest {
+  url: string;
+  tabId: number;
+  initiator?: string;
+  redirectUrl?: string;
+}
 
-/** The failed request and the event about its redirect arrive over different channels. */
-const EVENT_WAIT_MS = 300;
-const EVENT_POLL_MS = 25;
+/**
+ * How long to wait for the event that ends a failed request. It normally precedes the question.
+ * The browser reports nothing at all about a request it blocks before sending it.
+ */
+const PATIENCE_MS = 2_000;
 
-const DIRECT_STRATEGIES: ReadonlySet<string> = new Set([
-  TransferStrategy.HttpAudioVideoOneSource,
-  TransferStrategy.HttpAudioVideoOneSourceJsFetch,
-  TransferStrategy.HttpAudioVideoTwoSourcesJsFetch,
-  TransferStrategy.HttpStripAudioJsFetch,
-]);
+/** Requests remembered at once; far more than can be running. */
+const MAX_REPORTS = 500;
 
-const withoutFragment = (raw: string): string => raw.split("#", 1)[0] ?? raw;
-
-export type RedirectStep =
-  | { kind: "none" }
-  | { kind: "refused"; error: string }
-  | { kind: "next"; plan: DownloadPlan };
+interface Report {
+  /** Settled by the first event about the request: a redirect is reported before the failure. */
+  settle: (request: FailedRequest) => void;
+  settled: Promise<FailedRequest>;
+}
 
 export class Redirects {
-  /** Refused redirects of the last minute: requested address -> where it pointed to. */
-  private readonly targets = new BoundedCache<string, string>(100, 60_000);
+  private readonly reports = new Map<string, Report>();
 
-  /** @param ownOrigin origin of this extension; other sites' redirects are none of its business. */
+  /** @param ownOrigin origin of this extension, the initiator of its own requests. */
   constructor(private readonly ownOrigin: string) {}
 
-  note(details: { url: string; tabId: number; initiator?: string; redirectUrl: string }): void {
-    if (details.tabId !== -1 || details.initiator !== this.ownOrigin) return;
-    this.targets.set(withoutFragment(details.url), details.redirectUrl);
+  /** Address for a request that a page is about to make on the extension's behalf. */
+  addressForPage(url: URL): string {
+    const mark = newRequestMark();
+    this.reportOf(mark);
+    return withMark(url.href, mark);
   }
 
-  /** What to do after `plan` failed: ask at the address its server pointed to, or give up. */
-  async after(plan: DownloadPlan): Promise<RedirectStep> {
-    // YouTube has its own fallback, and playlists are only read at addresses they were found at.
-    if (plan.is_youtube || !DIRECT_STRATEGIES.has(plan.strategy)) return { kind: "none" };
-    for (let waited = 0; waited <= EVENT_WAIT_MS; waited += EVENT_POLL_MS) {
-      for (const source of ["url", "url_audio"] as const) {
-        const from = plan[source];
-        if (from === undefined) continue;
-        const target = this.take(from);
-        if (target !== undefined) return this.step(plan, source, from, target);
-      }
-      await new Promise((resolve) => setTimeout(resolve, EVENT_POLL_MS));
-    }
-    return { kind: "none" };
+  /** Take a "redirected" or "failed" event; anything that is not our own request is ignored. */
+  note(request: FailedRequest): void {
+    const mark = markOf(request.url);
+    if (mark === undefined) return;
+    const isOurs = request.tabId === -1 && request.initiator === this.ownOrigin;
+    if (isOurs || this.reports.has(mark)) this.reportOf(mark).settle(request);
   }
 
-  private take(from: URL): string | undefined {
-    const key = withoutFragment(from.href);
-    const target = this.targets.get(key);
-    this.targets.delete(key);
-    return target;
-  }
-
-  private step(plan: DownloadPlan, source: "url" | "url_audio", from: URL, target: string): RedirectStep {
-    // Captured headers stay with the origin they were captured on, wherever the file moved to.
-    const captureOrigin =
-      plan.headers_origin !== undefined && plan.headers_origin !== "" ? plan.headers_origin : plan.url.origin;
-    let next: URL;
+  /** Why the request with this mark failed, and where to go from there. Ask once per request. */
+  async next(mark: string | undefined): Promise<RedirectStep> {
+    if (mark === undefined) return { kind: "none" };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const request = await Promise.race([
+      this.reportOf(mark).settled,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), PATIENCE_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    this.reports.delete(mark);
+    if (request?.redirectUrl === undefined) return { kind: "none" };
+    let target: URL;
+    let from: URL;
     try {
-      next = new URL(target, from);
+      from = new URL(request.url);
+      // Without a fragment of its own a redirect target inherits the one of the request: our mark.
+      target = new URL(withoutFragment(request.redirectUrl), from);
     } catch {
       return { kind: "refused", error: "The server redirected to an invalid address" };
     }
-    if (!isSafeManifestChildUrl(next, captureOrigin)) {
-      const where = next.hostname === "" ? `scheme ${next.protocol}` : `host ${next.hostname}`;
+    // Like an address in a playlist: a private one is fine for a server that is that host itself.
+    if (!isSafeManifestChildUrl(target, from.origin)) {
+      const where = target.hostname === "" ? `scheme ${target.protocol}` : `host ${target.hostname}`;
       return { kind: "refused", error: `Redirect to ${where} refused by URL-safety gate` };
     }
-    return {
-      kind: "next",
-      plan: {
-        ...plan,
-        [source]: next,
-        // The page headers (Referer, Origin, Sec-Fetch-Site) described the old address.
-        headers: headersForPlan(plan.headers),
-        headers_origin: captureOrigin,
-      },
-    };
+    return { kind: "next", url: target.href };
+  }
+
+  private reportOf(mark: string): Report {
+    const known = this.reports.get(mark);
+    if (known !== undefined) return known;
+    let settle: Report["settle"] = () => undefined;
+    const settled = new Promise<FailedRequest>((resolve) => {
+      settle = resolve;
+    });
+    const report = { settle, settled };
+    this.reports.set(mark, report);
+    for (const oldest of this.reports.keys()) {
+      if (this.reports.size <= MAX_REPORTS) break;
+      this.reports.delete(oldest);
+    }
+    return report;
   }
 }
