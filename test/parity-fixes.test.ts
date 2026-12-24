@@ -381,7 +381,7 @@ describe("direct CDN transfers (live YouTube regression)", () => {
       label: "Content-Range total",
       planSize: undefined,
       contentLength: undefined,
-      responseHeaders: new Headers({ "content-length": "2000", "content-range": "bytes 0-1999/4000" }),
+      responseHeaders: new Headers({ "content-length": "4000", "content-range": "bytes 0-3999/4000" }),
     },
   ])("reports direct-download percentage from $label", async ({ planSize, contentLength, responseHeaders }) => {
     const progress: Array<Record<string, unknown>> = [];
@@ -392,21 +392,16 @@ describe("direct CDN transfers (live YouTube regression)", () => {
         if (value !== undefined) progress.push(value);
       },
     };
-    const data = new TextEncoder().encode("x".repeat(2000));
-    let sent = false;
+    const halves = [0, 1].map(() => new TextEncoder().encode("x".repeat(2000)));
     const worker = new DownloadWorker({
       channel,
       fetchImpl: (async () => ({
-        status: 200,
+        status: responseHeaders?.has("content-range") === true ? 206 : 200,
         ok: true,
         ...(responseHeaders !== undefined ? { headers: responseHeaders } : {}),
         body: {
           getReader: () => ({
-            read: async () => {
-              if (sent) return { done: true };
-              sent = true;
-              return { done: false, value: data };
-            },
+            read: async () => (halves.length === 0 ? { done: true } : { done: false, value: halves.shift() }),
           }),
         },
       })) as FetchLike,

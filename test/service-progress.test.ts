@@ -150,6 +150,27 @@ describe("service-side progress rate limiting", () => {
     service.stop();
   });
 
+  it("shows at once that a download waits, because nothing may follow for minutes", async () => {
+    const nowRef = { value: 2_750_000 };
+    const { gateway, service, session, progress } = createService(nowRef);
+    session.downloading.set("download_wait", downloadingEntry("download_wait"));
+    const pushes = (): number =>
+      gateway.contentSends.filter((envelope) => envelope.msg.name === REBUILD_MESSAGES.SessionSnapshot).length;
+
+    progress("download_wait", UPDATE(0));
+    const before = pushes();
+    nowRef.value += 100;
+    progress("download_wait", { ...UPDATE(0), waiting: "rate_limit" });
+    expect(session.downloading.get("download_wait")?.waiting).toBe("rate_limit");
+    expect(pushes()).toBe(before + 1);
+    // The next update has to keep its distance: a speed cannot be measured over a few milliseconds.
+    nowRef.value += 5;
+    progress("download_wait", UPDATE(500));
+    expect(session.downloading.get("download_wait")?.bitrate).toBe(0);
+    await flush();
+    service.stop();
+  });
+
   it("throttles each download independently", async () => {
     const nowRef = { value: 3_000_000 };
     const { service, session, progress } = createService(nowRef);

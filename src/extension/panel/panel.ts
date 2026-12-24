@@ -652,12 +652,17 @@ function enrichRowsWithMeasuredQuality(snapshot: PanelSnapshot): PanelSnapshot {
   };
 }
 
-function dropdownOpen(): boolean {
-  return list !== null && document.activeElement instanceof HTMLSelectElement && list.contains(document.activeElement);
+/** The mouse button went down on a row and is not up again. */
+let isPressed = false;
+
+/** Replacing the rows now would close an open dropdown, or swallow the click that has just begun. */
+function rowsInUse(): boolean {
+  const { activeElement } = document;
+  return isPressed || (activeElement instanceof HTMLSelectElement && list?.contains(activeElement) === true);
 }
 
 function flushPending(): void {
-  if (pendingSnapshot === undefined || dropdownOpen()) return;
+  if (pendingSnapshot === undefined || rowsInUse()) return;
   const snapshot = enrichRowsWithMeasuredQuality(pendingSnapshot);
   pendingSnapshot = undefined;
   rememberPreviews(snapshot);
@@ -689,7 +694,7 @@ function render(snapshot: PanelSnapshot): void {
   pageTitle.textContent = snapshot.page_title ?? snapshot.page_url ?? "No page";
   const signature = panelMediaSignature(enriched.media);
   if (signature !== lastRowSignature) {
-    if (dropdownOpen()) {
+    if (rowsInUse()) {
       pendingSnapshot = snapshot;
     } else {
       lastRowSignature = signature;
@@ -709,6 +714,17 @@ list?.addEventListener("focusout", () => {
   // Native dropdown closed: apply any snapshot that arrived while it was open.
   setTimeout(flushPending, 0);
 });
+
+list?.addEventListener("pointerdown", () => {
+  isPressed = true;
+});
+for (const [target, type] of [[document, "pointerup"], [document, "pointercancel"], [window, "blur"]] as const) {
+  target.addEventListener(type, () => {
+    isPressed = false;
+    // The click itself follows at once and needs the button it began on.
+    setTimeout(flushPending, 0);
+  });
+}
 
 // cancel button handler
 cancelButton?.addEventListener("click", () => {

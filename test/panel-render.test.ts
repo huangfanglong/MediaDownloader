@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
 import { Channel } from "../src/protocol/channels.js";
+import { MSG } from "../src/protocol/messages.js";
 import { encode } from "../src/protocol/serde.js";
 import { REBUILD_MESSAGES } from "../src/protocol/rebuild-messages.js";
 
@@ -206,5 +207,29 @@ describe("panel DOM boundary", () => {
     ) as { msg: { data: { tab_id: number } } } | undefined;
     expect(download?.msg.data.tab_id).toBe(9);
     vi.useRealTimers();
+  });
+
+  it("does not replace a row while the mouse button is down on it, which would swallow the click", async () => {
+    const panel = await bootPanel();
+    deliver(panel, snapshot());
+    const button = panel.list.querySelector<HTMLButtonElement>("button.media-download");
+    const clicks = (): unknown[] =>
+      panel.sent
+        .map((message) => (message as { msg: { name: string; data: { media_hash?: string } } }).msg)
+        .filter(({ name }) => name === MSG.contentToService.DoDownload)
+        .map(({ data }) => data.media_hash);
+
+    button?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    deliver(panel, snapshot({ media: [{ ...row, hash: "media_hash_2" }] }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(panel.list.querySelector("button.media-download")).toBe(button);
+    button?.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    button?.click();
+    expect(clicks()).toEqual(["media_hash_1"]);
+
+    // Afterwards the new row is shown.
+    await vi.advanceTimersByTimeAsync(0);
+    const current = panel.list.querySelector<HTMLButtonElement>("button.media-download");
+    expect(current?.dataset.mediaHash).toBe("media_hash_2");
   });
 });

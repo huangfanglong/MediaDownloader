@@ -16,10 +16,12 @@ import { Channel, cyrb53 } from "../protocol/channels.js";
 import { MSG } from "../protocol/messages.js";
 import { REBUILD_MESSAGES, RELAY_MESSAGES, type MediaStreamAck } from "../protocol/rebuild-messages.js";
 import { encode } from "../protocol/serde.js";
+import { ok } from "../core/option.js";
 import type { MediaItem, PlaylistEntry } from "../core/types.js";
 import { declaredSize } from "../transfer/declared-size.js";
 import { bytesForRange, checkRangeResponse, parseContentRange } from "../transfer/range-integrity.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
+import { StallWatch } from "../transfer/stall-watch.js";
 import {
   PAGE_ON_MEDIA_HINTS,
   PAGE_REQUEST_MEDIA_HINTS,
@@ -275,6 +277,9 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/** How long a page keeps asking a server that does not answer. */
+const PAGE_RELAY_PATIENCE_MS = 5 * 60_000;
+
 /**
  * Fetch media in the page's own context and stream it to the service worker.
  *
@@ -367,27 +372,16 @@ export async function handleMediaStreamRequest(
     }
     /** Complete size declared by response metadata, used when the URL itself carries no `clen`. */
     let rangeTotal: number | undefined;
-    for (let attempt = 0; attempt < 20000; attempt += 1) {
-      const end = offset + RANGE_BYTES - 1;
-      const response = await fetch(data.url, {
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        headers: { Range: `bytes=${offset}-${end}` },
-      }).catch((error: unknown) => {
-        isLost = true;
-        throw error;
-      });
-      // 416 means the previous chunk ended at the object size.
-      if (response.status === 416 && offset > 0) break;
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    /**
+     * Refuse a body that cannot belong at this offset before allocating it: an ignored range
+     * (HTTP 200 after the first chunk) or an oversized range would otherwise be read whole into
+     * this tab's memory. Returns the length of an acceptable body when the response tells.
+     */
+    const checkHeaders = (response: Response): number | undefined => {
       const contentRange = response.headers?.get?.("content-range") ?? null;
       const parsedRange = contentRange === null || contentRange.trim() === ""
         ? undefined
         : parseContentRange(contentRange);
-      // Refuse a body that cannot belong at this offset before allocating it: an ignored range
-      // (HTTP 200 after the first chunk) or an oversized range would otherwise be read whole
-      // into this tab's memory.
       if (contentRange !== null && parsedRange === undefined) {
         throw new Error(`invalid Content-Range "${contentRange}"`);
       }
@@ -417,7 +411,51 @@ export async function handleMediaStreamRequest(
           throw new Error(`whole-object response is ${contentLength} bytes, the URL advertises ${declared}`);
         }
       }
-      if (response.status === 200 && offset === 0) {
+      return contentLength;
+    };
+    /** `value` is the requested part; without it, the body has not been read yet. */
+    interface Answer {
+      response: Response;
+      contentLength?: number;
+      value?: Uint8Array;
+    }
+    const watch = new StallWatch();
+    let stalls = 0;
+    let lastArrival = Date.now();
+    for (let attempt = 0; attempt < 20000; attempt += 1) {
+      const end = offset + RANGE_BYTES - 1;
+      const requested = await watch.run<Answer>(stalls, async ({ signal, onBytes }) => {
+        const response = await fetch(data.url, {
+          credentials: "include",
+          cache: "no-store",
+          redirect: "error",
+          headers: { Range: `bytes=${offset}-${end}` },
+          signal,
+        }).catch((error: unknown) => {
+          isLost = !signal.aborted;
+          throw error;
+        });
+        if (!response.ok) return ok({ response });
+        const contentLength = checkHeaders(response);
+        if (response.status === 200) return ok({ response, contentLength });
+        const value = await readBodyWithin(response, RANGE_BYTES, onBytes);
+        if (value === undefined) throw new Error(`range response is larger than the requested ${RANGE_BYTES} bytes`);
+        return ok({ response, contentLength, value });
+      });
+      if (requested.tag === "Err") {
+        // Left hanging. Nothing of this part has been passed on yet, so just ask for it again. Not
+        // forever: the page only learns with its next chunk that the download was cancelled.
+        if (Date.now() - lastArrival > PAGE_RELAY_PATIENCE_MS) throw new Error("the server stopped answering");
+        stalls += 1;
+        continue;
+      }
+      stalls = 0;
+      lastArrival = Date.now();
+      const { response, contentLength, value } = requested.value;
+      // 416 means the previous chunk ended at the object size.
+      if (response.status === 416 && offset > 0) break;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (value === undefined) {
         const expected = declared ?? (contentLength !== undefined && contentLength > 0 ? contentLength : undefined);
         const received = await relayWholeBody(response, expected);
         if (received === undefined) return;
@@ -427,14 +465,13 @@ export async function handleMediaStreamRequest(
         if (received === 0) break;
         break;
       }
-      const value = new Uint8Array(await response.arrayBuffer());
       if (value.length === 0) break;
       const verdict = checkRangeResponse({
         requestedOffset: offset,
         requestedLength: RANGE_BYTES,
         status: response.status,
         bodyLength: value.length,
-        contentRange,
+        contentRange: response.headers?.get?.("content-range") ?? null,
         ...(declared === undefined ? {} : { declaredTotal: declared }),
       });
       if (verdict.tag === "Err") throw new Error(`range response rejected: ${verdict.reason}`);
@@ -551,7 +588,11 @@ export async function fetchPlaylistTextInPage(
 const PAGE_SEGMENT_MAX_BYTES = 16 * 1024 * 1024;
 
 /** Read a body, giving up (and stopping the transfer) as soon as it passes the limit. */
-async function readBodyWithin(response: Response, maxBytes: number): Promise<Uint8Array | undefined> {
+async function readBodyWithin(
+  response: Response,
+  maxBytes: number,
+  onBytes?: (received: number) => void,
+): Promise<Uint8Array | undefined> {
   const declared = Number(response.headers?.get?.("content-length") ?? Number.NaN);
   const reader = declared > maxBytes ? undefined : response.body?.getReader?.();
   if (declared > maxBytes) {
@@ -572,6 +613,7 @@ async function readBodyWithin(response: Response, maxBytes: number): Promise<Uin
       await reader.cancel().catch(() => undefined);
       return undefined;
     }
+    onBytes?.(total);
     chunks.push(read.value);
   }
   const bytes = new Uint8Array(total);

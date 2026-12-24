@@ -12,7 +12,12 @@ export interface FailedRequest {
   tabId: number;
   initiator?: string;
   redirectUrl?: string;
+  /** Chromium's name of the failure. */
+  error?: string;
 }
+
+/** The request was ended by whoever made it. */
+const GIVEN_UP = "net::ERR_ABORTED";
 
 /**
  * How long to wait for the event that ends a failed request. It normally precedes the question.
@@ -46,6 +51,8 @@ export class Redirects {
   note(request: FailedRequest): void {
     const mark = markOf(request.url);
     if (mark === undefined) return;
+    // A page repeats a request that hangs under the same mark, and it is the last one that counts.
+    if (request.redirectUrl === undefined && request.error === GIVEN_UP) return;
     const isOurs = request.tabId === -1 && request.initiator === this.ownOrigin;
     if (isOurs || this.reports.has(mark)) this.reportOf(mark).settle(request);
   }

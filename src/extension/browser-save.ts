@@ -106,7 +106,11 @@ export class BrowserSaver {
         const interruptReason = delta.error?.current;
         void this.gateway.downloads
           .search({ id: browserId })
-          .then((items) => settleWith(items[0], interruptReason))
+          .then((items) => {
+            // Already removed from the browser's list: there is nothing left to wait for.
+            if (items[0] === undefined) finish({ ...toTerminalState(undefined), interruptReason });
+            else settleWith(items[0], interruptReason);
+          })
           .catch(() => undefined); // a lost confirming snapshot is not a state; the re-check decides
       });
       /**

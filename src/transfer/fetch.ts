@@ -404,7 +404,10 @@ function responseTotalBytes(response: FetchResponseLike): number | undefined {
 }
 
 export interface FetchBytesOptions {
-  /** Body-read deadline; defaults to `BODY_READ_TIMEOUT_MS` (30 s, E12). */
+  /**
+   * Longest wait for the response, and then for each part of its body; defaults to
+   * `BODY_READ_TIMEOUT_MS` (30 s, E12). `Infinity` for a request that a `StallWatch` looks after.
+   */
   timeoutMs?: number;
   /** Abort once the body exceeds this many bytes (defends against hostile manifests). */
   maxBytes?: number;
@@ -414,6 +417,8 @@ export interface FetchBytesOptions {
   signal?: AbortSignal;
   /** Redirect handling; automatic callers pass `"error"` so a request cannot leave the gated URL. */
   redirect?: RequestRedirect;
+  /** Look at a successful response before its body is read; an error rejects it. */
+  onResponse?: (response: FetchResponseLike) => RetryError | undefined;
   /** Write chunks to a consumer instead of retaining and concatenating the complete body. */
   onChunk?: (chunk: Uint8Array) => void | Promise<void>;
   /** Full response size from Content-Range or Content-Length, before body streaming begins. */
@@ -422,36 +427,29 @@ export interface FetchBytesOptions {
   onBytes?: (fetchedBytes: number, totalBytes?: number) => void;
 }
 
-/** A combined signal plus the cleanup that releases the listeners it attached to its parents. */
-interface CombinedSignal {
-  signal?: AbortSignal;
+/** A controller that is also aborted by its parents, plus the cleanup that detaches it from them. */
+export interface LinkedController {
+  controller: AbortController;
   dispose(): void;
 }
 
 /**
- * Combine two optional abort signals without relying on `AbortSignal.any` (Node/browser parity).
+ * Give one request its own controller, without relying on `AbortSignal.any` (Node/browser parity).
  *
  * The parent signals usually outlive the request (a download-level signal outlives its segments),
  * so the listeners are released by `dispose()` when the request settles; otherwise they would
  * accumulate for the whole download.
  */
-function combineSignals(
-  first?: AbortSignal,
-  second?: AbortSignal,
-): CombinedSignal {
-  if (first === undefined) return { signal: second, dispose: () => undefined };
-  if (second === undefined || second === first) return { signal: first, dispose: () => undefined };
-  if (first.aborted) return { signal: first, dispose: () => undefined };
-  if (second.aborted) return { signal: second, dispose: () => undefined };
+export function linkedController(...signals: ReadonlyArray<AbortSignal | undefined>): LinkedController {
   const controller = new AbortController();
+  const parents = [...new Set(signals)].filter((signal) => signal !== undefined);
   const abort = (): void => controller.abort();
-  first.addEventListener("abort", abort, { once: true });
-  second.addEventListener("abort", abort, { once: true });
+  if (parents.some((parent) => parent.aborted)) abort();
+  else for (const parent of parents) parent.addEventListener("abort", abort, { once: true });
   return {
-    signal: controller.signal,
+    controller,
     dispose: () => {
-      first.removeEventListener("abort", abort);
-      second.removeEventListener("abort", abort);
+      for (const parent of parents) parent.removeEventListener("abort", abort);
     },
   };
 }
@@ -463,6 +461,7 @@ async function withDeadline<T>(
   promise: Promise<T>,
   timeoutMs: number,
 ): Promise<T | typeof TIMED_OUT> {
+  if (timeoutMs === Number.POSITIVE_INFINITY) return promise;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
     timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
@@ -479,6 +478,11 @@ const isAbortError = (error: unknown): boolean =>
     ? error.name === "AbortError"
     : error instanceof Error && error.name === "AbortError";
 
+/** Stop a response whose body is of no use; unread, it would keep its connection busy. */
+function discard(response: FetchResponseLike): void {
+  void response.body?.getReader().cancel?.().catch(() => undefined);
+}
+
 /**
  * One HTTP attempt: fetch + read the whole body into memory with a deadline.
  */
@@ -488,11 +492,11 @@ export async function fetchBytes(
   init: FetchInitLike = {},
   options: FetchBytesOptions = {},
 ): Promise<Result<FetchBytesResult, RetryError>> {
-  const combined = combineSignals(init.signal, options.signal);
+  const request = linkedController(init.signal, options.signal);
   try {
-    return await fetchBytesAttempt(fetchImpl, url, init, options, combined.signal);
+    return await fetchBytesAttempt(fetchImpl, url, init, options, request.controller);
   } finally {
-    combined.dispose();
+    request.dispose();
   }
 }
 
@@ -501,26 +505,32 @@ async function fetchBytesAttempt(
   url: string,
   init: FetchInitLike,
   options: FetchBytesOptions,
-  signal: AbortSignal | undefined,
+  controller: AbortController,
 ): Promise<Result<FetchBytesResult, RetryError>> {
-  if (signal?.aborted) return err(abortedError());
+  const { signal } = controller;
+  if (signal.aborted) return err(abortedError());
 
   let headers = init.headers;
   if (init.range !== undefined) {
     headers = new Headers(init.headers);
     headers.set("Range", init.range);
   }
-  const requestInit: FetchInitLike = {};
+  const requestInit: FetchInitLike = { signal };
   if (headers !== undefined) requestInit.headers = headers;
-  if (signal !== undefined) requestInit.signal = signal;
   if (init.cache !== undefined) requestInit.cache = init.cache;
   if (init.credentials !== undefined) requestInit.credentials = init.credentials;
   const redirect = init.redirect ?? options.redirect;
   if (redirect !== undefined) requestInit.redirect = redirect;
 
+  const timeoutMs = options.timeoutMs ?? BODY_READ_TIMEOUT_MS;
   let response: FetchResponseLike;
   try {
-    response = await fetchImpl(url, requestInit);
+    const answer = await withDeadline(fetchImpl(url, requestInit), timeoutMs);
+    if (answer === TIMED_OUT) {
+      controller.abort();
+      return err(timeoutError("No response"));
+    }
+    response = answer;
   } catch (error) {
     if (isAbortError(error)) return err(abortedError());
     if (error instanceof RefusedAddressError) return err(refusedError(error.message));
@@ -530,15 +540,22 @@ async function fetchBytesAttempt(
   }
 
   if (response.status >= 400 && response.status <= 599) {
+    discard(response);
     const retryAfter = response.headers?.get?.("retry-after") ?? null;
     return err(httpError(response.status, undefined, parseRetryAfterMs(retryAfter)));
   }
-  if (!response.ok)
+  if (!response.ok) {
+    discard(response);
     return err(otherError(`Unkown failure - status ${response.status}`));
+  }
   if (response.body === null) return err(otherError("No body"));
+  const objection = options.onResponse?.(response);
+  if (objection !== undefined) {
+    discard(response);
+    return err(objection);
+  }
 
   const totalBytes = responseTotalBytes(response);
-  const timeoutMs = options.timeoutMs ?? BODY_READ_TIMEOUT_MS;
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -554,12 +571,12 @@ async function fetchBytesAttempt(
   try {
     if (totalBytes !== undefined) options.onTotalSize?.(totalBytes);
     for (;;) {
-      if (signal?.aborted) return err(abortedError());
+      if (signal.aborted) return err(abortedError());
       let read: { done: boolean; value?: Uint8Array } | typeof TIMED_OUT;
       try {
         read = await withDeadline(reader.read(), timeoutMs);
       } catch (error) {
-        if (signal?.aborted || isAbortError(error)) return err(abortedError());
+        if (signal.aborted || isAbortError(error)) return err(abortedError());
         return err(readError(error instanceof Error ? error.message : String(error)));
       }
       if (read === TIMED_OUT) return err(timeoutError("Timeout"));

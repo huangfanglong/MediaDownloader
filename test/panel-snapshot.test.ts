@@ -36,7 +36,10 @@ const validSnapshot = () =>
     },
     media: [media()],
     downloading: new Map([
-      ["download_1", { status: "downloading", percent: 42, fetched_bytes_count: 1024, bitrate: 8_000 }],
+      [
+        "download_1",
+        { status: "downloading", percent: 42, fetched_bytes_count: 1024, bitrate: 8_000, waiting: "no_answer" },
+      ],
     ]),
     notifications: new Map([["notification_1", { type: "download_error", details: "boom" }]]),
   });

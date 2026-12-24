@@ -156,7 +156,6 @@ export class MediaDownloaderService {
   private readonly manifests: ManifestEnrichment;
   private readonly tabHealing: TabHealing;
   /** Media hashes with a download in flight (review 4.1 duplicate downloads). */
-  private readonly activeMediaHashes = new Set<string>();
   /** Decides when state reaches the panel and when the session is written. */
   private readonly publisher: SessionPublisher;
   /** Last accepted progress update per download (the 2 Hz contract in core/types.ts). */
@@ -694,10 +693,8 @@ export class MediaDownloaderService {
     const menuItemId = String(info.menuItemId);
     const tabId = tab?.id;
     if (tabId === undefined || !menuItemId.startsWith(MEDIA_MENU_PREFIX)) return;
-    const media = this.engine.mediaForTab(tabId).get(menuItemId.slice(MEDIA_MENU_PREFIX.length));
-    const meta = this.session.discovered.get(tabId)?.meta;
-    if (!media || !meta) return;
-    await this.startDownloadFor(media, meta);
+    const item = await this.itemToDownload(tabId, menuItemId.slice(MEDIA_MENU_PREFIX.length));
+    if (item !== undefined) await this.startDownloadFor(item.media, item.meta);
   }
 
   // -------------------------------------------------------------------------
@@ -1140,17 +1137,44 @@ export class MediaDownloaderService {
    * (URLs, Headers) never has to cross the message bus.
    */
   private async startDownload(payload: DoDownloadPayload): Promise<void> {
-    const media = this.engine.mediaForTab(payload.tab_id).get(payload.media_hash);
-    const meta = this.session.discovered.get(payload.tab_id)?.meta;
-    // The row can disappear between the snapshot and the click (navigation, tab close, dismiss):
-    // start nothing rather than a download without a resolved media item and page metadata.
-    if (media === undefined || meta === undefined) return;
+    const item = await this.itemToDownload(payload.tab_id, payload.media_hash);
+    if (item === undefined) return;
     const requestedFormat = normalizeOutputFormat(payload.output_format);
-    await this.startDownloadFor(media, meta, {
+    await this.startDownloadFor(item.media, item.meta, {
       ...(payload.preferred_entry !== undefined ? { preferredEntry: payload.preferred_entry } : {}),
       ...(requestedFormat !== undefined ? { requestedFormat } : {}),
       ...(payload.source === "hls" || payload.source === "fmt" ? { requestedSource: payload.source } : {}),
     });
+  }
+
+  /**
+   * What a click on a row or menu entry is about. The item can be gone by then (navigation, tab
+   * close, dismiss); a click that does nothing at all looks broken, so the user is told.
+   */
+  private async itemToDownload(
+    tabId: number,
+    hash: string,
+  ): Promise<{ media: MediaItem; meta: TabMeta } | undefined> {
+    const media = this.engine.findMedia(tabId, hash);
+    if (media !== undefined) await this.ensureTabMeta(tabId).catch(() => undefined);
+    const meta = this.session.discovered.get(tabId)?.meta;
+    if (media !== undefined && meta !== undefined) return { media, meta };
+    this.addNotification({
+      type: "download_error",
+      timestamp: this.now(),
+      details: "This media is no longer on the page. Reload the page and try again.",
+    });
+    await this.publish();
+    return undefined;
+  }
+
+  /**
+   * The hash of an item can change while it is being downloaded, so this looks at the downloads
+   * themselves. A separate list of hashes kept the first one for good, and the next click on that
+   * media did nothing.
+   */
+  private isDownloading(hash: string): boolean {
+    return [...this.session.downloading.values()].some(({ media }) => media.hash === hash);
   }
 
   /**
@@ -1162,7 +1186,7 @@ export class MediaDownloaderService {
     meta: TabMeta,
     selection: DownloadSelection = {},
   ): Promise<void> {
-    if (this.activeMediaHashes.has(media.hash)) return;
+    if (this.isDownloading(media.hash)) return;
     if (media.type === "mpd_playlist") {
       this.addNotification({
         type: "download_error",
@@ -1242,7 +1266,6 @@ export class MediaDownloaderService {
       await this.publish();
       return;
     }
-    this.activeMediaHashes.add(downloadMedia.hash);
     this.session.downloading.set(plan.download_id, {
       bitrate: 0,
       status: "queuing",
@@ -1259,12 +1282,15 @@ export class MediaDownloaderService {
     const abort = new AbortController();
     this.transferAborts.set(plan.download_id, abort);
     try {
-      const outcome = await this.queue.queueTask(
-        () => this.executeDownload(plan, downloadMedia, meta, abort.signal),
-        plan.download_id,
-        plan.is_youtube,
-        connectionKey,
-      );
+      const outcome = await this.queue
+        .queueTask(
+          () => this.executeDownload(plan, downloadMedia, meta, abort.signal),
+          plan.download_id,
+          plan.is_youtube,
+          connectionKey,
+        )
+        // Whatever went wrong, the row must not stay "downloading" for ever.
+        .catch((error: unknown): Result<TransferOutcome, string> => ({ tag: "Err", error: workerErrorMessage(error) }));
       await this.finishDownload(plan, downloadMedia, meta, outcome);
     } finally {
       this.transferAborts.delete(plan.download_id);
@@ -1548,16 +1574,20 @@ export class MediaDownloaderService {
       const known = progress.percent?.is_known === true;
       if (
         last !== undefined &&
+        progress.waiting === undefined &&
         now - last < PROGRESS_INTERVAL_MS &&
         !(known && this.lastProgressWasKnown.get(downloadId) !== true)
       ) {
         return;
       }
       this.lastProgressEmitAt.set(downloadId, now);
-      this.lastProgressWasKnown.set(downloadId, known);
+      if (progress.waiting === undefined) this.lastProgressWasKnown.set(downloadId, known);
     }
+    const { waiting } = entry;
     applyDownloadProgress(entry, progress, now);
-    this.publisher.progress();
+    // Nothing else may follow for minutes, so this must not fall victim to the panel's rate limit.
+    if (entry.waiting !== waiting) void this.publish();
+    else this.publisher.progress();
   }
 
   private async finishDownload(
@@ -1569,7 +1599,6 @@ export class MediaDownloaderService {
     this.session.downloading.delete(plan.download_id);
     this.lastProgressEmitAt.delete(plan.download_id);
     this.lastProgressWasKnown.delete(plan.download_id);
-    this.activeMediaHashes.delete(media.hash);
     this.userCancelled.delete(plan.download_id);
     if (isErr(outcome)) {
       console.warn("[media-downloader] download failed", outcome.error, composeFilename(plan));

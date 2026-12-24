@@ -18,6 +18,7 @@ import {
   abortedError,
   httpError,
   otherError,
+  stalledError,
   timeoutError,
   tooLargeError,
 } from "../src/transfer/retry.js";
@@ -99,13 +100,14 @@ describe("retry constants (proven numbers)", () => {
     expect(MANIFEST_RETRY_POLICY.maxAttempts).toBe(5);
   });
 
-  it("classifies terminal errors: 404/416, timeout, abort, oversized body", () => {
+  it("classifies terminal errors: 404/416, timeout, abort, oversized body, given up", () => {
     expect(isTerminalRetryError(httpError(404))).toBe(true);
     expect(isTerminalRetryError(httpError(416))).toBe(true);
     expect(isTerminalRetryError(httpError(500))).toBe(false);
     expect(isTerminalRetryError(timeoutError())).toBe(true);
     expect(isTerminalRetryError(abortedError())).toBe(true);
     expect(isTerminalRetryError(tooLargeError("Response exceeds 1 bytes"))).toBe(true);
+    expect(isTerminalRetryError(stalledError("request"))).toBe(true);
     expect(isTerminalRetryError(otherError("boom"))).toBe(false);
   });
 
@@ -505,6 +507,32 @@ describe("fetchBytes (E12)", () => {
       { timeoutMs: 5 },
     );
     expect(result).toEqual(err(timeoutError("Timeout")));
+  });
+
+  it("ends a request that is not answered in time", async () => {
+    let signal: AbortSignal | undefined;
+    const silent: FetchLike = (_url, init) => {
+      signal = init?.signal;
+      return new Promise(() => undefined);
+    };
+    const result = await fetchBytes(silent, "https://x/", {}, { timeoutMs: 5 });
+    expect(result).toEqual(err(timeoutError("No response")));
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("does not leave the body of a refused response unread", async () => {
+    let cancels = 0;
+    const refusal = (status: number): FetchResponseLike => ({
+      status,
+      ok: status === 206,
+      body: { getReader: () => ({ read: async () => ({ done: true }), cancel: async () => void (cancels += 1) }) },
+    });
+    await fetchBytes(fakeFetch(refusal(429)), "https://x/");
+    await fetchBytes(fakeFetch(refusal(304)), "https://x/");
+    const objection = otherError("another file");
+    const rejected = await fetchBytes(fakeFetch(refusal(206)), "https://x/", {}, { onResponse: () => objection });
+    expect(rejected).toEqual(err(objection));
+    expect(cancels).toBe(3);
   });
 
   it("returns an aborted error when the signal aborts the fetch", async () => {
@@ -954,6 +982,9 @@ describe("terminal download state ", () => {
         interruptReason: "USER_CANCELED",
       }),
     ).toEqual(err(userAbortReason()));
+    expect(mapDownloadTerminalState({ state: "interrupted", error: "USER_CANCELED" })).toEqual(
+      err(userAbortReason()),
+    );
   });
 
   it("maps interrupted errors to their browser string", () => {

@@ -64,6 +64,15 @@ describe("what is known about a failed request", () => {
     expect(await step("https://never.test/", 60_000)).toEqual([{ kind: "none" }, 2_000]);
   });
 
+  it("is about the last try when the page gave up earlier ones", async () => {
+    const known = redirects();
+    const url = known.addressForPage(new URL(START));
+    const page = { url, tabId: 7, initiator: "https://site.test" };
+    known.note({ ...page, error: "net::ERR_ABORTED" });
+    known.note({ ...page, redirectUrl: "https://a.test/1" });
+    expect(await known.next(url.split("#")[1])).toEqual({ kind: "next", url: "https://a.test/1" });
+  });
+
   it("comes from our own requests only", async () => {
     vi.useFakeTimers();
     const known = redirects();

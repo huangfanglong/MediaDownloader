@@ -245,12 +245,12 @@ describe("fetchBytes releases combined-signal listeners", () => {
     expect(counters).toEqual({ added: 2, removed: 2 });
   });
 
-  it("attaches no listener when only one signal is supplied", async () => {
+  it("removes them as well when only one signal is supplied", async () => {
     const counters = { added: 0, removed: 0 };
     const { response } = trackedBody([bytes(1)]);
     const result = await fetchBytes(async () => response, "https://x/", {}, { signal: countingSignal(counters) });
     expect(result.tag).toBe("Ok");
-    expect(counters).toEqual({ added: 0, removed: 0 });
+    expect(counters).toEqual({ added: 1, removed: 1 });
   });
 });
 

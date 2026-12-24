@@ -21,6 +21,16 @@ describe("download progress sampling", () => {
     expect(entry.bitrate).toBe(0);
   });
 
+  it("remembers why nothing arrives until something does", () => {
+    const entry = downloadingEntry();
+    applyDownloadProgress(entry, { status: "downloading", fetched_bytes_count: 1_000 }, 1000);
+    applyDownloadProgress(entry, { status: "downloading", fetched_bytes_count: 2_000 }, 2000);
+    applyDownloadProgress(entry, { status: "downloading", fetched_bytes_count: 2_000, waiting: "no_answer" }, 7000);
+    expect(entry).toMatchObject({ waiting: "no_answer", bitrate: 0 });
+    applyDownloadProgress(entry, { status: "downloading", fetched_bytes_count: 3_000 }, 8000);
+    expect(entry.waiting).toBeUndefined();
+  });
+
   it("keeps stored percentages on the 0..100 scale the panel renders", () => {
     const entry = downloadingEntry();
     applyDownloadProgress(entry, { status: "downloading", percent: { is_known: true, value: 42.5 } }, 1000);

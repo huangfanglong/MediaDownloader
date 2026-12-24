@@ -143,6 +143,36 @@ describe("save settle semantics ", () => {
     harness.service.stop();
   }, 60_000);
 
+  it.each([
+    // The dialog can be refused before anybody listens for changes ...
+    ["is refused at once", { state: "interrupted", error: "USER_CANCELED" }, false],
+    // ... and the browser can have dropped the item by the time it is looked up.
+    ["is refused and removed from the list", undefined, true],
+  ])("ends without an error when the save %s", async (_name, found, isAnnounced) => {
+    const harness = createHarness(FIXTURE);
+    const { item, meta } = await discoverStandard(harness);
+    const downloads = controlledDownloads();
+    let isRefused = false;
+    const listed = downloads.fake.search.bind(downloads.fake);
+    downloads.fake.search = async (query: { id: number }) =>
+      isRefused || !isAnnounced ? (found === undefined ? [] : [{ id: query.id, ...found }]) : listed(query);
+    (harness.gateway as unknown as { downloads: unknown }).downloads = downloads.fake;
+
+    vi.useFakeTimers();
+    const delivery = harness.gateway.deliverToService(doDownloadEnvelope(item, meta));
+    await waitForSavedRequest(downloads);
+    isRefused = true;
+    if (isAnnounced) downloads.emit(100, "interrupted", "USER_CANCELED");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const session = harness.service.getSession();
+    expect(session.downloading.size).toBe(0);
+    expect(session.notifications.size).toBe(0);
+    await delivery;
+    vi.useRealTimers();
+    harness.service.stop();
+  }, 60_000);
+
   it("stops the browser-level download when the panel cancels during the save phase", async () => {
     const harness = createHarness(FIXTURE);
     const { item, meta } = await discoverStandard(harness);

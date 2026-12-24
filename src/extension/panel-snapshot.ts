@@ -4,7 +4,13 @@
  * The original UI renders directly from storage state; the rebuild pushes an explicit snapshot so
  * the panel never depends on internal Map/URL/Headers shapes (and can be tested without a DOM).
  */
-import { encryptedMediaMessage, type MediaItem, type PlaylistEntry, type TabMeta } from "../core/types.js";
+import {
+  encryptedMediaMessage,
+  type MediaItem,
+  type PlaylistEntry,
+  type TabMeta,
+  type WaitReason,
+} from "../core/types.js";
 import { renderBasename } from "../naming/render.js";
 import { autoContainer } from "../plan/build.js";
 import { selectPlaylistEntry } from "../plan/strategies.js";
@@ -49,6 +55,8 @@ export interface PanelDownloadRow {
   percent?: number;
   fetched_bytes_count?: number;
   bitrate?: number;
+  /** Why nothing arrives at the moment. */
+  waiting?: WaitReason;
 }
 
 export interface PanelNotificationRow {
@@ -94,6 +102,7 @@ export interface PanelSnapshotInput {
       percent?: number;
       fetched_bytes_count?: number;
       bitrate: number;
+      waiting?: WaitReason;
       media?: { hash?: string };
       meta?: { tab_id?: number };
     }
@@ -343,6 +352,7 @@ export function buildPanelSnapshot(input: PanelSnapshotInput): PanelSnapshot {
       ...(entry.percent !== undefined ? { percent: entry.percent } : {}),
       ...(entry.fetched_bytes_count !== undefined ? { fetched_bytes_count: entry.fetched_bytes_count } : {}),
       ...(entry.bitrate !== undefined ? { bitrate: entry.bitrate } : {}),
+      ...(entry.waiting !== undefined ? { waiting: entry.waiting } : {}),
     })),
     notifications: [...input.notifications.values()].map((notification) => ({
       type:
@@ -496,6 +506,7 @@ function parseDownloadRow(value: unknown): PanelDownloadRow | undefined {
   const bitrate = asFiniteNumber(value.bitrate);
   const mediaHash = asString(value.media_hash);
   const tabId = asFiniteNumber(value.tab_id);
+  const { waiting } = value;
   return {
     download_id: downloadId,
     status,
@@ -504,6 +515,7 @@ function parseDownloadRow(value: unknown): PanelDownloadRow | undefined {
     ...(percent !== undefined ? { percent } : {}),
     ...(fetched !== undefined ? { fetched_bytes_count: fetched } : {}),
     ...(bitrate !== undefined ? { bitrate } : {}),
+    ...(waiting === "rate_limit" || waiting === "no_answer" ? { waiting } : {}),
   };
 }
 

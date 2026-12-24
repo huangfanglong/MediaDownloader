@@ -11,11 +11,12 @@ import type { Result } from "../core/option.js";
 import { Channel } from "../protocol/channels.js";
 import { RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
 import { checkedFetch, MAX_REDIRECTS, TOO_MANY_REDIRECTS } from "../transfer/checked-fetch.js";
-import { fetchBytes, headersForPlan, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
+import { headersForPlan, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
 import { checkRangeResponse } from "../transfer/range-integrity.js";
-import { declaredSize } from "../transfer/ranged.js";
+import { declaredSize, fetchPart } from "../transfer/ranged.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
 import { markOf } from "../transfer/request-mark.js";
+import { StallWatch } from "../transfer/stall-watch.js";
 import type { BrowserGateway, Envelope } from "./gateways.js";
 import type { Redirects } from "./redirects.js";
 import { workerErrorMessage, type WorkerClient } from "./worker-client.js";
@@ -222,12 +223,22 @@ export class WorkerRelay {
     const fetchImpl = checkedFetch(this.deps.fetchImpl, (mark) => this.deps.redirects.next(mark));
     let offset = 0;
     let finished = false;
+    const watch = new StallWatch({
+      onSilence: () => {
+        this.deps.onProgress(plan.download_id, {
+          status: "downloading",
+          fetched_bytes_count: offset,
+          waiting: "no_answer",
+        });
+      },
+    });
     try {
       for (let attempt = 0; attempt < 20000; attempt += 1) {
         if (signal.aborted) return { tag: "Err", error: "user_abort" };
         if (total !== undefined && offset >= total) break;
         const end = offset + chunkSize - 1;
-        const fetched = await fetchBytes(
+        const fetched = await fetchPart(
+          watch,
           fetchImpl,
           plan.url.href,
           { headers: scopedHeaders, range: `bytes=${offset}-${end}` },

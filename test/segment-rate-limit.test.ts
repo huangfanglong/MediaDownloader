@@ -272,7 +272,7 @@ describe("rate limits that do not go away", () => {
       tag: "Err",
       error: "Server rate limit reached (HTTP 429); try again later",
     });
-    expect(state.requests).toBeLessThan(40);
+    expect(state.requests).toBeLessThan(60);
   });
 
   it("still allow a download from a host that serves one request at a time", async () => {

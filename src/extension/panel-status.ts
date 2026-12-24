@@ -24,6 +24,12 @@ const DOWNLOAD_LABELS: Record<string, { label: string; detail: string }> = {
   finalizing: { label: "Finishing file", detail: "Processing the downloaded media…" },
 };
 
+/** Shown in place of the speed while nothing arrives; short enough for a narrow side panel. */
+const WAITING_NOTES: Record<NonNullable<PanelDownloadRow["waiting"]>, string> = {
+  rate_limit: "paused by server limit",
+  no_answer: "waiting for server",
+};
+
 const NOTIFICATION_LABELS: Record<string, string> = {
   download_complete: "Download complete",
   download_success: "Download complete",
@@ -38,9 +44,11 @@ const NOTIFICATION_LABELS: Record<string, string> = {
   tos: "Please review the terms of service",
 };
 
+const capitalize = (value: string): string => `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
+
 const humanize = (value: string): string => {
   const words = value.replace(/[_-]+/gu, " ").trim();
-  return words.length === 0 ? "Update" : `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+  return words.length === 0 ? "Update" : capitalize(words);
 };
 
 const validPercent = (value: number | undefined): number | undefined => {
@@ -81,7 +89,8 @@ const downloadPresentation = (downloads: readonly PanelDownloadRow[]): StatusPre
     (entry) => entry.status === "downloading" && formatBytes(entry.fetched_bytes_count) !== undefined,
   );
   const bytes = formatBytes(bytesEntry?.fetched_bytes_count);
-  const speed = formatSpeed(downloads.find((entry) => entry.status === "downloading")?.bitrate);
+  const running = downloads.find((entry) => entry.status === "downloading");
+  const speed = formatSpeed(running?.bitrate);
   const known = DOWNLOAD_LABELS[first.status];
   const label = downloads.length > 1 ? `Downloading ${downloads.length} items` : known?.label ?? humanize(first.status);
   const activity = percent !== undefined
@@ -89,9 +98,12 @@ const downloadPresentation = (downloads: readonly PanelDownloadRow[]): StatusPre
     : bytes !== undefined
       ? `${bytes} downloaded`
       : undefined;
-  const detail = activity !== undefined
+  const progress = activity !== undefined
     ? `${activity}${speed !== undefined ? ` · ${speed}` : ""}`
     : speed ?? known?.detail ?? (downloads.length > 1 ? "Transfers in progress..." : "In progress...");
+  const received = percent !== undefined ? `${percent}% · ` : bytes !== undefined ? `${bytes} · ` : "";
+  const detail =
+    running?.waiting === undefined ? progress : capitalize(`${received}${WAITING_NOTES[running.waiting]}`);
   return {
     tone: "progress",
     label,

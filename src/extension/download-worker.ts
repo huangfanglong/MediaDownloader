@@ -15,7 +15,13 @@ import { MSG, type DownloadProgressPayload } from "../protocol/messages.js";
 import { RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
 import { decode } from "../protocol/serde.js";
 import type { BroadcastChannelLike } from "./gateways.js";
-import type { DownloadPlan, DownloadProgress, IncompleteReason, TransferOutcome } from "../core/types.js";
+import type {
+  DownloadPlan,
+  DownloadProgress,
+  IncompleteReason,
+  TransferOutcome,
+  WaitReason,
+} from "../core/types.js";
 import {
   PROGRESS_INTERVAL_MS,
   TransferStrategy,
@@ -46,9 +52,11 @@ import { checkedFetch, type RedirectStep } from "../transfer/checked-fetch.js";
 import {
   headersForPlan,
   fetchBytes,
+  linkedController,
   scopedHeadersFor,
   type FetchLike,
 } from "../transfer/fetch.js";
+import { HostPace } from "../transfer/host-pace.js";
 import { resolveTransferLimits, type TransferLimits } from "../transfer/limits.js";
 import {
   convertArgs,
@@ -69,20 +77,24 @@ import {
 } from "../transfer/ffmpeg.js";
 import { bytesForRange, parseByteRange } from "../transfer/range-integrity.js";
 import { declaredSize, fetchRanged, isRangeBoundCdn } from "../transfer/ranged.js";
+import { fetchResumable } from "../transfer/resume.js";
 import { endingReasonToMessage } from "../transfer/save.js";
 import { muxFragmentedMp4ToSink } from "../transfer/mux-fmp4.js";
 import { normalizeMediaOutputExtension } from "../transfer/sniff.js";
+import { StallWatch, type WatchedRequest } from "../transfer/stall-watch.js";
 import {
   DEFAULT_SEGMENT_CONCURRENCY,
   abortedError,
   otherError,
-  sleepWithAbort,
+  isTerminalRetryError,
+  withRetry,
   withSegmentRetry,
-  withManifestRetry,
+  MANIFEST_RETRY_POLICY,
   type RetryError,
 } from "../transfer/retry.js";
 import { isSafeManifestChildUrl, isSafeSegmentUrl } from "../transfer/url-safety.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import { BoundedCache } from "./bounded-cache.js";
 import { fetchAdapter } from "./fetch-adapter.js";
 import {
   createStagedFile,
@@ -99,6 +111,15 @@ import {
 /** Segment fetch concurrency proven in the original (semaphore 4, 1 when throttled). */
 export const SEGMENT_CONCURRENCY = DEFAULT_SEGMENT_CONCURRENCY;
 export const THROTTLED_SEGMENT_CONCURRENCY = 1;
+
+/** Refusals (HTTP 403) after which a segment counts as forbidden, even while requests are limited. */
+const MAX_FORBIDDEN_REPLIES = 8;
+
+/** Servers whose request limits are remembered at once. */
+const MAX_KNOWN_SERVERS = 100;
+
+/** Time a server has to show that it still answers at all. */
+const ALIVE_CHECK_TIMEOUT_MS = 10_000;
 
 /** Largest whole file accepted in reply to a byte-range segment request that ignored the range. */
 const MAX_UNRANGED_FILE_BYTES = 16 * 1024 * 1024;
@@ -181,7 +202,7 @@ interface ConversionInput {
   cleanup: () => Promise<void>;
 }
 
-type TrackProgress = (fetchedBytes: number, totalBytes?: number) => void;
+type TrackProgress = (fetchedBytes: number, totalBytes?: number, waiting?: WaitReason) => void;
 
 /**
  * A requested format this plan can never produce, checked before anything is downloaded. WebM is
@@ -261,6 +282,8 @@ export class DownloadWorker {
   /** Serialises every ffmpeg job so the active-plan log marker has one owner. */
   private ffmpegTail: Promise<void> = Promise.resolve();
   private announcedReady = false;
+  /** What is known about the servers that streams come from. A playlist can name thousands. */
+  private readonly paces = new BoundedCache<string, HostPace>(MAX_KNOWN_SERVERS, Number.POSITIVE_INFINITY);
   /** Questions the service has not answered yet, by request id. */
   private readonly questions = new Map<string, (answer: Record<string, unknown>) => void>();
 
@@ -627,6 +650,9 @@ export class DownloadWorker {
     const onTotalSize = (size: number): void => {
       totalSize = size;
     };
+    const onWaiting = (): void => {
+      this.emitProgress(plan.download_id, { ...downloadingProgress(total), waiting: "no_answer" });
+    };
     const captureOrigin =
       plan.headers_origin !== undefined && plan.headers_origin !== ""
         ? plan.headers_origin
@@ -637,6 +663,7 @@ export class DownloadWorker {
         const ranged = await fetchRanged(fetchImpl, plan.url, scopedHeaders, {
           signal,
           redirect: "error",
+          onWaiting,
           onChunk,
           onBytes: (fetched) => {
             this.emitProgress(plan.download_id, downloadingProgress(fetched));
@@ -648,12 +675,8 @@ export class DownloadWorker {
         }
       } else {
         const directUrl = plan.url.href;
-        let fetched = await fetchBytes(
-          fetchImpl,
-          directUrl,
-          { headers: scopedHeaders },
-          { signal, onChunk, onTotalSize, redirect: "error" },
-        );
+        const resumable = { signal, onChunk, onTotalSize, onWaiting };
+        let fetched = await fetchResumable(fetchImpl, directUrl, { headers: scopedHeaders }, resumable);
         if (
           fetched.tag === "Err" &&
           total === 0 &&
@@ -661,11 +684,11 @@ export class DownloadWorker {
           [400, 401, 403, 416].includes(fetched.error.status ?? 0)
         ) {
           console.info("[media-downloader] retrying direct request with Range: bytes=0-", directUrl);
-          fetched = await fetchBytes(
+          fetched = await fetchResumable(
             fetchImpl,
             directUrl,
             { headers: scopedHeaders, range: "bytes=0-" },
-            { signal, onChunk, onTotalSize, redirect: "error" },
+            resumable,
           );
         }
         if (fetched.tag === "Err") {
@@ -732,6 +755,7 @@ export class DownloadWorker {
     }
     let total = 0;
     let totalSize: number | undefined;
+    const onWaiting = (): void => onProgress?.(total, totalSize, "no_answer");
     const onChunk = async (chunk: Uint8Array): Promise<void> => {
       await staged.append(chunk);
       total += chunk.byteLength;
@@ -741,6 +765,7 @@ export class DownloadWorker {
         const ranged = await fetchRanged(fetchImpl, url, scopedHeaders, {
           signal,
           redirect: "error",
+          onWaiting,
           onChunk,
           onBytes: (fetched, reportedTotal) => {
             totalSize = reportedTotal;
@@ -752,12 +777,13 @@ export class DownloadWorker {
           return err(failureText(ranged.error, "ranged "));
         }
       } else {
-        const fetched = await fetchBytes(
+        const fetched = await fetchResumable(
           fetchImpl,
           url.href,
           { headers: scopedHeaders },
           {
             signal,
+            onWaiting,
             onChunk: async (chunk) => {
               await onChunk(chunk);
               onProgress?.(total, totalSize);
@@ -765,7 +791,6 @@ export class DownloadWorker {
             onTotalSize: (reportedTotal) => {
               totalSize = reportedTotal;
             },
-            redirect: "error",
           },
         );
         if (fetched.tag === "Err") {
@@ -1042,7 +1067,7 @@ export class DownloadWorker {
         sourceIndex: number,
         activeSources: readonly number[] = [0, 1],
       ): TrackProgress =>
-        (fetched, total) => {
+        (fetched, total, waiting) => {
           fetchedSources[sourceIndex] = fetched;
           if (total !== undefined) totalSources[sourceIndex] = total;
           const fetchedBytes = activeSources.reduce((sum, index) => sum + fetchedSources[index]!, 0);
@@ -1054,6 +1079,7 @@ export class DownloadWorker {
             status: "downloading",
             fetched_bytes_count: fetchedBytes,
             ...(percent === undefined ? {} : { percent: { is_known: true, value: percent } }),
+            ...(waiting === undefined ? {} : { waiting }),
           });
         };
       const ffmpeg = this.deps.ffmpeg;
@@ -1808,119 +1834,54 @@ export class DownloadWorker {
       });
     };
 
-    const fetchImpl = this.fetchFor(plan.download_id);
+    const reportWaiting = (waiting: WaitReason): void => {
+      this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: fetchedBytes, waiting });
+    };
 
-    // Slow segment requests only after the server explicitly says it is rate limiting. A 403 before
-    // any 429 is an authorization rejection (for example a missing bot-protection cookie or page
-    // request context); after a 429 the host also uses 403 for some of the rejected requests, so
-    // those must be retried instead of skipped.
-    let nextRequestAt = 0;
-    /** End of the current rate-limit pause; unlike `nextRequestAt` it ignores normal spacing. */
-    let cooldownUntil = 0;
-    let requestSpacingMs = 0;
-    /** Pauses in a row without a single segment arriving; any progress starts the count again. */
-    let rateLimitHits = 0;
-    let wasRateLimited = false;
-    /**
-     * Most requests this host seems to tolerate at once. A limit that comes back while concurrency
-     * is being raised is a standing one (some hosts allow a single connection), so the download
-     * settles just below it. Every so often it tries one more, in case the limit was temporary.
-     */
-    let concurrencyCeiling = concurrency;
-    let successesAtCeiling = 0;
-    const CEILING_PROBE_STREAK = 30;
-    let consecutiveSegmentSuccesses = 0;
-    let activeSegmentRequests = 0;
-    let maxActiveSegmentRequests = concurrency;
-    let recoveringFromRateLimit = false;
-    const segmentWaiters: Array<() => void> = [];
-    const rateLimitBaseDelayMs = this.deps.rateLimitBaseDelayMs ?? 1000;
-    const MAX_RATE_LIMIT_HITS = 8;
-    const MAX_RATE_LIMIT_PAUSE_MS = 60_000;
-    const MAX_RETRY_AFTER_MS = 5 * 60_000;
-    const RATE_LIMIT_RECOVERY_STREAK = 3;
-    const isRateLimitFailure = (error: {
-      kind: string;
-      status?: number;
-      retryAfterMs?: number;
-    }): boolean =>
-      error.kind === "http" &&
-      (error.status === 429 ||
-        (error.status === 403 && (recoveringFromRateLimit || error.retryAfterMs !== undefined)));
-    const wakeSegmentWaiters = (): void => {
-      for (const wake of segmentWaiters.splice(0)) wake();
-    };
-    const acquireSegmentSlot = async (): Promise<boolean> => {
-      while (!signal?.aborted && fatal === undefined) {
-        if (activeSegmentRequests < maxActiveSegmentRequests) {
-          activeSegmentRequests += 1;
-          return true;
-        }
-        await new Promise<void>((resolve) => {
-          const waiter = (): void => {
-            signal?.removeEventListener("abort", waiter);
-            resolve();
-          };
-          segmentWaiters.push(waiter);
-          signal?.addEventListener("abort", waiter, { once: true });
-        });
-      }
-      return false;
-    };
-    const releaseSegmentSlot = (): void => {
-      activeSegmentRequests -= 1;
-      wakeSegmentWaiters();
-    };
-    const waitForRequestSlot = async (): Promise<void> => {
-      while (!signal?.aborted) {
-        const now = Date.now();
-        const slot = Math.max(now, nextRequestAt);
-        if (slot <= now) {
-          nextRequestAt = now + requestSpacingMs;
-          return;
-        }
-        await sleepWithAbort(slot - now, signal);
-      }
-    };
-    const noteRateLimit = (retryAfterMs?: number): boolean => {
-      const activeBefore = maxActiveSegmentRequests;
-      maxActiveSegmentRequests = 1;
-      recoveringFromRateLimit = true;
-      const now = Date.now();
-      const askedPauseMs = Math.min(MAX_RETRY_AFTER_MS, retryAfterMs ?? 0);
-      // Requests already in flight when the pause began report their rejection during the pause.
-      // They do not consume another retry; the scheduled retry handles them. Comparing with
-      // `nextRequestAt` instead also matched every retry answered within the request spacing, so
-      // the limit was never reached and the server was asked once per second for half an hour.
-      if (now < cooldownUntil) {
-        cooldownUntil = Math.max(cooldownUntil, now + askedPauseMs);
-        nextRequestAt = Math.max(nextRequestAt, cooldownUntil);
-        return true;
-      }
-      if (rateLimitHits >= MAX_RATE_LIMIT_HITS) return false;
-      if (wasRateLimited && activeBefore > 1) concurrencyCeiling = activeBefore - 1;
-      wasRateLimited = true;
-      successesAtCeiling = 0;
-      rateLimitHits += 1;
-      requestSpacingMs =
-        requestSpacingMs === 0
-          ? rateLimitBaseDelayMs
-          : Math.min(2000, requestSpacingMs * 2);
-      const cooldown = Math.max(
-        askedPauseMs,
-        Math.min(MAX_RATE_LIMIT_PAUSE_MS, rateLimitBaseDelayMs * 2 ** (rateLimitHits - 1)),
+    const fetchImpl = this.fetchFor(plan.download_id);
+    const watch = new StallWatch({ onSilence: () => reportWaiting("no_answer") });
+
+    /** The segment that arrived last. */
+    let delivered: AnnotatedDescriptor | undefined;
+    /** While nothing arrives: does the server still send what it has sent before? */
+    const isServerAlive = async (): Promise<boolean> => {
+      if (delivered === undefined) return false;
+      const { url, range, requestHeaders: headers } = delivered;
+      const known = await fetchBytes(
+        fetchImpl,
+        url,
+        { headers, ...(range === undefined ? {} : { range }) },
+        {
+          signal: over.controller.signal,
+          redirect: "error",
+          stopAfterBytes: 1,
+          timeoutMs: ALIVE_CHECK_TIMEOUT_MS,
+        },
       );
-      cooldownUntil = now + cooldown;
-      nextRequestAt = Math.max(nextRequestAt, cooldownUntil);
-      // A pause is deliberate waiting, not a stalled transfer: keep the service's watchdog calm.
-      this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: fetchedBytes });
-      console.warn(
-        "[media-downloader] server rate limit reached; pausing segment downloads for",
-        cooldown,
-        "ms",
-      );
-      return true;
+      if (known.tag === "Ok") return true;
+      const { status = 0 } = known.error;
+      return status >= 400 && status < 500 && status !== 429;
     };
+
+    /** The servers of this stream, and how many segments each still has to deliver. */
+    const servers = new Map<string, { pace: HostPace; segmentsLeft: number }>();
+    const serverOf = (url: string): { pace: HostPace; segmentsLeft: number } => {
+      const { host } = new URL(url);
+      const server = servers.get(host) ?? { pace: this.paceOf(host), segmentsLeft: 0 };
+      servers.set(host, server);
+      return server;
+    };
+    for (const { url } of annotatedDescriptors) serverOf(url).segmentsLeft += 1;
+    /** Aborted when the download is cancelled or has failed: whatever still runs or waits then ends. */
+    const over = linkedController(signal);
+    const leaveServers = [...servers.values()].map((server) =>
+      server.pace.join({
+        remaining: () => server.segmentsLeft,
+        // A pause is deliberate waiting, not a stalled transfer: this also keeps the service's
+        // watchdog calm.
+        onPause: () => reportWaiting("rate_limit"),
+      }),
+    );
 
     const worker = async (): Promise<void> => {
       for (;;) {
@@ -1936,16 +1897,29 @@ export class DownloadWorker {
         if (descriptor.aes128) {
           throw new Error("Encrypted HLS is not supported");
         }
-        // wrap segment fetch in withSegmentRetry (5 attempts, 0/500/1000/1500ms backoff)
-        const fetchSegment = async (): ReturnType<typeof fetchBytes> => {
+        const server = serverOf(descriptor.url);
+        const { pace } = server;
+        // A 403 before any 429 is an authorization rejection (for example a missing bot-protection
+        // cookie or page request context). After a 429 the host also uses it for some of the requests
+        // over the limit, so those must be retried instead of skipped.
+        const isRateLimitFailure = ({ kind, status, retryAfterMs }: RetryError): boolean =>
+          kind === "http" &&
+          (status === 429 || (status === 403 && (pace.isRecovering || retryAfterMs !== undefined)));
+        const fetchSegment = async (watched: WatchedRequest): ReturnType<typeof fetchBytes> => {
           const wanted = descriptor.range === undefined ? undefined : parseByteRange(descriptor.range);
           const wantedBytes = wanted === undefined ? undefined : wanted.end - wanted.start + 1;
           const result = await fetchBytes(
             fetchImpl,
             descriptor.url,
-            { headers: descriptor.requestHeaders, ...(descriptor.range ? { range: descriptor.range } : {}) },
             {
-              signal,
+              headers: descriptor.requestHeaders,
+              signal: watched.signal,
+              ...(descriptor.range ? { range: descriptor.range } : {}),
+            },
+            {
+              signal: over.controller.signal,
+              timeoutMs: Number.POSITIVE_INFINITY,
+              onBytes: watched.onBytes,
               // A server that ignores Range answers with the whole file. A small one can be cut to
               // size; reading a large one again for every segment would multiply the traffic.
               maxBytes:
@@ -1971,60 +1945,49 @@ export class DownloadWorker {
             : err(otherError(`segment range rejected: ${part.error}`));
         };
         let forbiddenReplies = 0;
+        let stalls = 0;
+        /** Stalls that this segment is to blame for, and not the server as a whole. */
+        let ownStalls = 0;
         const fetchSegmentPaced = async (): Promise<Awaited<ReturnType<typeof fetchSegment>>> => {
           for (;;) {
-            if (!(await acquireSegmentSlot())) return err(abortedError());
+            const turn = await pace.enter(over.controller.signal);
+            if (turn === undefined) return err(abortedError());
             try {
-              await waitForRequestSlot();
-              const result = await fetchSegment();
+              const result = await watch.run(stalls, fetchSegment);
               if (result.tag === "Ok") {
-                rateLimitHits = 0;
-                if (concurrencyCeiling < concurrency && (successesAtCeiling += 1) >= CEILING_PROBE_STREAK) {
-                  successesAtCeiling = 0;
-                  concurrencyCeiling += 1;
-                  recoveringFromRateLimit = true;
-                }
-                // One success can race with a still-rejected sibling, so wait for a short streak.
-                // Then raise concurrency one step at a time and close the gap; a fresh 429 drops
-                // straight back to one request and pauses again.
-                if (recoveringFromRateLimit) {
-                  consecutiveSegmentSuccesses += 1;
-                  if (consecutiveSegmentSuccesses >= RATE_LIMIT_RECOVERY_STREAK) {
-                    consecutiveSegmentSuccesses = 0;
-                    const wasThrottledToOne = maxActiveSegmentRequests === 1;
-                    maxActiveSegmentRequests = Math.min(
-                      concurrencyCeiling,
-                      maxActiveSegmentRequests + 1,
-                    );
-                    requestSpacingMs =
-                      maxActiveSegmentRequests >= concurrency
-                        ? 0
-                        : Math.max(0, Math.floor(requestSpacingMs / 2));
-                    if (wasThrottledToOne && maxActiveSegmentRequests > 1) {
-                      console.info(
-                        "[media-downloader] server rate limit cleared; restoring segment concurrency",
-                      );
-                    }
-                    if (maxActiveSegmentRequests >= concurrencyCeiling && requestSpacingMs === 0) {
-                      recoveringFromRateLimit = false;
-                      console.info("[media-downloader] segment download speed restored");
-                    }
-                  }
-                }
+                delivered = descriptor;
+                pace.accept(turn);
                 return result;
+              }
+              if (result.error.kind === "stalled") {
+                stalls += 1;
+                const { scope } = result.error;
+                if (scope === "request" || (scope === "silence" && (await isServerAlive()))) {
+                  ownStalls += 1;
+                  // Every other time the caller gets to try something else.
+                  if (ownStalls % 2 === 0) return result;
+                }
+                console.info(
+                  "[media-downloader] asking for segment",
+                  index + 1,
+                  "again:",
+                  result.error.message,
+                  describeSegmentTarget(descriptor.url),
+                );
+                continue;
               }
               // A host that limits rates also answers some requests with 403, but a segment that
               // never gets anything else is simply forbidden and must not hold up the others.
-              if (result.error.status === 403 && (forbiddenReplies += 1) > MAX_RATE_LIMIT_HITS) {
+              if (result.error.status === 403 && (forbiddenReplies += 1) > MAX_FORBIDDEN_REPLIES) {
                 return err({ ...result.error, kind: "other", message: "HTTP 403" });
               }
-              if (isRateLimitFailure(result.error) && noteRateLimit(result.error.retryAfterMs)) {
-                consecutiveSegmentSuccesses = 0;
+              const { status, retryAfterMs } = result.error;
+              if (isRateLimitFailure(result.error) && pace.refuse(turn, { retryAfterMs, isCertain: status === 429 })) {
                 continue;
               }
               return result;
             } finally {
-              releaseSegmentSlot();
+              pace.leave(turn);
             }
           }
         };
@@ -2065,7 +2028,7 @@ export class DownloadWorker {
               plan.download_id,
               descriptor.url,
               descriptor.range,
-              signal,
+              over.controller.signal,
             );
             if (viaPage !== undefined) {
               pageSegmentFallbacks += 1;
@@ -2079,7 +2042,7 @@ export class DownloadWorker {
           }
           if (first.tag === "Ok") return first;
           if (first.error.kind === "aborted" || first.error.kind === "too_large") return first;
-          return withSegmentRetry(fetchSegmentPaced, signal);
+          return withSegmentRetry(fetchSegmentPaced, over.controller.signal);
         })();
         if (
           response.tag === "Err" &&
@@ -2139,11 +2102,13 @@ export class DownloadWorker {
             describeSegmentTarget(descriptor.url),
           );
           chunks[index] = null;
+          server.segmentsLeft -= 1;
           if (staged !== undefined) await queueFlush();
           reportSegmentProgress();
           continue;
         }
         chunks[index] = response.value.bytes;
+        server.segmentsLeft -= 1;
         if (typeof descriptor.duration_s === "number") fetchedDurationS += descriptor.duration_s;
         retainedBytes += response.value.bytes.byteLength;
         fetchedBytes += response.value.bytes.byteLength;
@@ -2165,6 +2130,7 @@ export class DownloadWorker {
       await Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => worker()));
       await writeChain;
     } catch (error) {
+      over.controller.abort();
       wakeFlushWaiters();
       if (staged !== undefined) await staged.abort().catch(() => undefined);
       // Check if error was due to abort
@@ -2172,6 +2138,9 @@ export class DownloadWorker {
         return err("user_abort");
       }
       return err(fatal ?? String(error));
+    } finally {
+      over.dispose();
+      for (const leaveServer of leaveServers) leaveServer();
     }
 
     // Final abort check (detect late abort after loop completes)
@@ -2221,6 +2190,18 @@ export class DownloadWorker {
     });
   }
 
+  private paceOf(host: string): HostPace {
+    let pace = this.paces.get(host);
+    if (pace === undefined) {
+      pace = new HostPace({
+        baseDelayMs: this.deps.rateLimitBaseDelayMs,
+        onLearned: (summary) => console.warn("[media-downloader]", host, summary),
+      });
+      this.paces.set(host, pace);
+    }
+    return pace;
+  }
+
   private async fetchPlaylistText(
     downloadId: string,
     url: URL,
@@ -2234,24 +2215,40 @@ export class DownloadWorker {
       return err(`Playlist ${refusedTarget(url)} refused by URL-safety gate`);
     }
     const scoped = scopedHeadersFor(url.href, captureOrigin, headers);
-    // use tested withManifestRetry instead of hand-rolled loop
     const fetchImpl = this.fetchFor(downloadId);
-    const response = await withManifestRetry(async () => {
-      return fetchBytes(
-        fetchImpl,
-        url.href,
-        { headers: scoped },
-        { signal, maxBytes: MAX_HLS_MANIFEST_BYTES, redirect: "error" },
-      );
-    }, signal);
-
-    if (response.tag === "Err") {
-      // Convert RetryError to string, treating aborted as special marker
-      if (response.error.kind === "aborted") {
-        return err("user_abort");
+    const pace = this.paceOf(url.host);
+    let isWorthWaiting = false;
+    const fetchOnce = async (): ReturnType<typeof fetchBytes> => {
+      const turn = await pace.enter(signal ?? new AbortController().signal);
+      if (turn === undefined) return err(abortedError());
+      try {
+        const result = await fetchBytes(
+          fetchImpl,
+          url.href,
+          { headers: scoped },
+          { signal, maxBytes: MAX_HLS_MANIFEST_BYTES, redirect: "error" },
+        );
+        if (result.tag === "Ok") pace.accept(turn);
+        else if (result.error.status === 429) {
+          isWorthWaiting = pace.refuse(turn, { retryAfterMs: result.error.retryAfterMs, isCertain: true });
+        }
+        return result;
+      } finally {
+        pace.leave(turn);
       }
-      if (response.error.kind === "refused") return err(failureText(response.error));
-      if (response.error.kind !== "too_large") {
+    };
+    const isLimited = (error: RetryError): boolean => error.status === 429;
+    const leaveServer = pace.join({
+      remaining: () => 1,
+      onPause: () => this.emitProgress(downloadId, { status: "downloading", waiting: "rate_limit" }),
+    });
+    try {
+      let response = await withRetry(fetchOnce, {
+        ...MANIFEST_RETRY_POLICY,
+        isTerminal: (error) => isLimited(error) || isTerminalRetryError(error),
+        signal,
+      });
+      if (response.tag === "Err" && !["aborted", "refused", "too_large"].includes(response.error.kind)) {
         // Some CDNs reject extension-originated requests but accept the page's own fetch.
         const viaPage = await this.requestPagePlaylist(downloadId, url.href, signal);
         if (viaPage !== undefined) {
@@ -2263,18 +2260,23 @@ export class DownloadWorker {
           );
           return ok(viaPage);
         }
+        // A server that limits requests refuses playlists like everything else, for example when a
+        // download is started again right after it was finished. It will not do so for ever.
+        while (response.tag === "Err" && isLimited(response.error) && isWorthWaiting) response = await fetchOnce();
       }
-      const status =
-        response.error.kind === "http" && response.error.status !== undefined
-          ? ` (HTTP ${response.error.status})`
-          : "";
-      return err(`${response.error.message ?? "manifest fetch failed"}${status}`);
+      if (response.tag === "Ok") {
+        return ok({
+          text: new TextDecoder().decode(response.value.bytes),
+          url: new URL(response.value.finalUrl ?? url.href),
+        });
+      }
+      const { kind, status, message = "manifest fetch failed" } = response.error;
+      if (kind === "aborted") return err("user_abort");
+      if (kind === "refused") return err(failureText(response.error));
+      return err(kind === "http" && status !== undefined ? `${message} (HTTP ${status})` : message);
+    } finally {
+      leaveServer();
     }
-
-    return ok({
-      text: new TextDecoder().decode(response.value.bytes),
-      url: new URL(response.value.finalUrl ?? url.href),
-    });
   }
 
   /** Ask the service something only it can find out; an empty object when it cannot, either. */
@@ -2356,13 +2358,16 @@ export class DownloadWorker {
       const progressIsKnown = progress.percent?.is_known === true;
       if (
         progress.status === "downloading" &&
+        progress.waiting === undefined &&
         now - state.lastProgressAt < PROGRESS_INTERVAL_MS &&
         !(progressIsKnown && state.lastProgressWasKnown !== true)
       ) {
         return;
       }
       state.lastProgressAt = now;
-      if (progress.status === "downloading") state.lastProgressWasKnown = progressIsKnown;
+      if (progress.status === "downloading" && progress.waiting === undefined) {
+        state.lastProgressWasKnown = progressIsKnown;
+      }
     }
     this.post(
       MSG.worker.DownloadProgress,

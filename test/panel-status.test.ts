@@ -56,6 +56,14 @@ describe("panel status presentation", () => {
     ).toBe("43% complete · 2.8 MB/s");
   });
 
+  it("says why a download stands still instead of repeating its last speed", () => {
+    const waiting = (reason: PanelDownloadRow["waiting"], percent?: number): string | undefined =>
+      statusPresentation([{ ...download("downloading", percent), bitrate: 22_400_000, waiting: reason }], []).detail;
+    expect(waiting("no_answer", 38)).toBe("38% · waiting for server");
+    expect(waiting("rate_limit", 38)).toBe("38% · paused by server limit");
+    expect(waiting("no_answer")).toBe("Waiting for server");
+  });
+
   it("humanizes unknown worker states", () => {
     expect(statusPresentation([download("waiting_for_network")], [])).toMatchObject({
       label: "Waiting for network",

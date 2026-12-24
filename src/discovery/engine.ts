@@ -691,11 +691,13 @@ export class DiscoveryEngine {
 
     const canonicalHash = this.canonicalHash(item, extra.manifestText);
     if (canonicalHash !== undefined && canonicalHash !== hash) {
-      if (tab.media.has(canonicalHash)) {
-        tab.media.delete(hash);
-        return tab.media.get(canonicalHash) ?? null;
-      }
       tab.media.delete(hash);
+      const known = tab.media.get(canonicalHash);
+      if (known !== undefined) {
+        known.former_hash = hash;
+        return known;
+      }
+      item.former_hash = hash;
       item.hash = canonicalHash;
       tab.media.set(canonicalHash, item);
     }
@@ -732,6 +734,12 @@ export class DiscoveryEngine {
   /** Read-only view of a tab's media map, keyed by item hash (D29). */
   mediaForTab(tabId: number): ReadonlyMap<string, MediaItem> {
     return this.tabs.get(tabId)?.media ?? EMPTY_MEDIA_MAP;
+  }
+
+  /** An item by its hash, or by the provisional one it had when somebody last looked. */
+  findMedia(tabId: number, hash: string): MediaItem | undefined {
+    const media = this.mediaForTab(tabId);
+    return media.get(hash) ?? [...media.values()].find((item) => item.former_hash === hash);
   }
 
   /** Tabs currently holding a registry entry (D29). */

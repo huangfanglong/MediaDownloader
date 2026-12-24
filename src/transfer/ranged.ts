@@ -12,9 +12,16 @@
  */
 import { err, ok, type Result } from "../core/option.js";
 import { declaredSize } from "./declared-size.js";
-import { fetchBytes, type FetchLike } from "./fetch.js";
+import {
+  fetchBytes,
+  type FetchBytesOptions,
+  type FetchBytesResult,
+  type FetchInitLike,
+  type FetchLike,
+} from "./fetch.js";
 import { checkRangeResponse } from "./range-integrity.js";
 import { abortedError, otherError, tooLargeError, withRetry, type RetryError } from "./retry.js";
+import { StallWatch } from "./stall-watch.js";
 
 /** Largest accepted range from the live probe; 2 MiB worked, 4 MiB was rejected. */
 export const RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
@@ -40,6 +47,8 @@ export interface RangedFetchOptions {
   redirect?: RequestRedirect;
   onBytes?: (fetched: number, total: number | undefined) => void;
   onChunk?: (chunk: Uint8Array) => void | Promise<void>;
+  /** Nothing is arriving at the moment. */
+  onWaiting?: () => void;
   /**
    * Aggregate byte ceiling for the URL. Without `onChunk` it bounds what is retained in memory;
    * with `onChunk` it is a total transfer cap (the consumer still receives every chunk).
@@ -70,6 +79,27 @@ function concatenateParts(parts: readonly Uint8Array[], total: number): Uint8Arr
   return output;
 }
 
+/** Request one part of a file, again whenever the server leaves the request hanging. */
+export async function fetchPart(
+  watch: StallWatch,
+  fetchImpl: FetchLike,
+  url: string,
+  init: FetchInitLike,
+  options: Omit<FetchBytesOptions, "timeoutMs" | "onBytes" | "onChunk">,
+): Promise<Result<FetchBytesResult, RetryError>> {
+  for (let stalls = 0; ; stalls += 1) {
+    const result = await watch.run(stalls, (watched) =>
+      fetchBytes(
+        fetchImpl,
+        url,
+        { ...init, signal: watched.signal },
+        { ...options, timeoutMs: Number.POSITIVE_INFINITY, onBytes: watched.onBytes },
+      ),
+    );
+    if (result.tag === "Ok" || result.error.kind !== "stalled") return result;
+  }
+}
+
 /** Download `url` with sequential bounded `Range` requests and return the combined bytes. */
 export async function fetchRanged(
   fetchImpl: FetchLike,
@@ -79,6 +109,7 @@ export async function fetchRanged(
 ): Promise<Result<RangedFetchResult, RetryError>> {
   const chunkSize = Math.max(64 * 1024, Math.min(options.chunkSize ?? RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES));
   const total = declaredSize(url);
+  const watch = new StallWatch({ onSilence: options.onWaiting });
   const parts: Uint8Array[] = [];
   let offset = 0;
   let fetchedTotal: number | undefined = total;
@@ -98,7 +129,8 @@ export async function fetchRanged(
     // transient failure is retried here instead of aborting the whole transfer.
     const result = await withRetry(
       () =>
-        fetchBytes(
+        fetchPart(
+          watch,
           fetchImpl,
           url.href,
           { headers, range: `bytes=${offset}-${end}` },

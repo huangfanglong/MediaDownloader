@@ -3,7 +3,7 @@
  *
  * Everything here is data plus pure functions over it; the worker owns when state changes.
  */
-import type { DownloadPlan, DownloadProgress, MediaItem, TabMeta } from "../core/types.js";
+import type { DownloadPlan, DownloadProgress, MediaItem, TabMeta, WaitReason } from "../core/types.js";
 import { clampPercent } from "../core/progress.js";
 import { isCredentialHeader } from "../transfer/fetch.js";
 import { composeFilename } from "../transfer/save.js";
@@ -19,9 +19,12 @@ export interface DownloadingEntry {
   output_duration_s?: number;
   /** Timestamp of the last byte sample; used only for interval download speed. */
   progress_sample_at?: number;
+  /** Why nothing arrives at the moment. */
+  waiting?: WaitReason;
 }
 
 export function applyDownloadProgress(entry: DownloadingEntry, progress: DownloadProgress, now: number): void {
+  entry.waiting = progress.waiting;
   if (progress.status === "finalizing") {
     entry.status = "finalizing";
     return;

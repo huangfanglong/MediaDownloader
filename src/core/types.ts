@@ -93,6 +93,8 @@ export interface MediaItem {
   type: MediaType;
   /** `media_hash_<cyrb53>`; per-tab identity used for dedupe and UI keys. */
   hash: string;
+  /** The provisional hash it had before its playlist was read. */
+  former_hash?: string;
   is_youtube: boolean;
   /** Request headers captured for the response; replayed on manifest/segment fetches. */
   sent_headers: Headers;
@@ -256,7 +258,12 @@ export interface DownloadProgress {
   percent?: { is_known: boolean; value: number };
   fetched_bytes_count?: number;
   output_duration_s?: number;
+  /** Set while nothing arrives; the next report without it says that it goes on. */
+  waiting?: WaitReason;
 }
+
+/** Why a running download stands still: the server refuses more requests for now, or is silent. */
+export type WaitReason = "rate_limit" | "no_answer";
 
 /**
  * Minimum gap between `downloading` progress updates: the 2 Hz budget promised above.

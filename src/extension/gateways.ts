@@ -115,7 +115,7 @@ export interface WebRequestGateway {
    * redirect is reported first as the one and then as the other.
    */
   onRedirectOrError(
-    handler: (details: WebRequestDetails & { redirectUrl?: string }) => void,
+    handler: (details: WebRequestDetails & { redirectUrl?: string; error?: string }) => void,
     filter: WebRequestFilter,
   ): () => void;
 }

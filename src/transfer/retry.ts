@@ -27,7 +27,11 @@ export type RetryErrorKind =
   | "read"
   | "too_large"
   | "refused"
+  | "stalled"
   | "other";
+
+/** What else was arriving when a request was given up: plenty, nothing at all, or hardly anything. */
+export type StallScope = "request" | "silence" | "slowness";
 
 export interface RetryError {
   kind: RetryErrorKind;
@@ -35,6 +39,8 @@ export interface RetryError {
   status?: number;
   /** Parsed `Retry-After` delay for rate-limited responses, when present. */
   retryAfterMs?: number;
+  /** Only with `kind === "stalled"`. */
+  scope?: StallScope;
   message?: string;
 }
 
@@ -97,6 +103,19 @@ export class RefusedAddressError extends Error {
   }
 }
 
+const STALL_MESSAGES: Record<StallScope, string> = {
+  request: "the server left the request hanging",
+  silence: "the server stopped answering",
+  slowness: "the server became very slow",
+};
+
+/** The request was left hanging and given up, see stall-watch.ts. */
+export const stalledError = (scope: StallScope): RetryError => ({
+  kind: "stalled",
+  scope,
+  message: STALL_MESSAGES[scope],
+});
+
 export const otherError = (message: string): RetryError => ({
   kind: "other",
   message,
@@ -114,13 +133,16 @@ export const otherError = (message: string): RetryError => ({
  *  - A body over the caller's ceiling (`too_large`) is the same size on every attempt; retrying
  *    would download up to the ceiling four more times and delay the failure the caller must show.
  *  - A `refused` address is refused every time.
+ *  - Whoever watches a request asks again by itself when it `stalled`; this error is what is left
+ *    when that did not help.
  */
 export function isTerminalRetryError(error: RetryError): boolean {
   if (
     error.kind === "aborted" ||
     error.kind === "timeout" ||
     error.kind === "too_large" ||
-    error.kind === "refused"
+    error.kind === "refused" ||
+    error.kind === "stalled"
   )
     return true;
   return (
@@ -132,7 +154,7 @@ export function isTerminalRetryError(error: RetryError): boolean {
 // Proven policy constants
 // ---------------------------------------------------------------------------
 
-/** Body-read timeout for one response (`vr`). Evidence E12. */
+/** Longest wait for a response, and for each part of its body (`vr`). Evidence E12. */
 export const BODY_READ_TIMEOUT_MS = 30_000;
 /** Manifest fetch attempts (`xr = 5`; loop refetches immediately). Evidence E17/E13. */
 export const MANIFEST_ATTEMPTS = 5;
@@ -247,18 +269,6 @@ export function withSegmentRetry<T>(
   return withRetry(run, {
     maxAttempts: SEGMENT_RETRY_POLICY.maxAttempts,
     delayFor: SEGMENT_RETRY_POLICY.delayFor,
-    ...(signal === undefined ? {} : { signal }),
-  });
-}
-
-/** Convenience wrapper for manifest fetches (E17). */
-export function withManifestRetry<T>(
-  run: (attempt: number) => Promise<Result<T, RetryError>>,
-  signal?: AbortSignal,
-): Promise<Result<T, RetryError>> {
-  return withRetry(run, {
-    maxAttempts: MANIFEST_RETRY_POLICY.maxAttempts,
-    delayFor: MANIFEST_RETRY_POLICY.delayFor,
     ...(signal === undefined ? {} : { signal }),
   });
 }

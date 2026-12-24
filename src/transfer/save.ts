@@ -113,7 +113,8 @@ export function downloadNotFoundReason(): EndingReason {
 /**
  * Map a settled `downloads.search` / `onChanged` snapshot to the recovered result:
  *  - `complete` + filename ⇒ `Ok({path})`;
- *  - interrupted by the user (`interruptReason === "USER_CANCELED"`) ⇒ `Err(userAbort)`;
+ *  - interrupted by the user (`USER_CANCELED`, from the event or from the snapshot when that was
+ *    faster) ⇒ `Err(userAbort)`;
  *  - other errors keep the browser error string as an other-failure message.
  * `in_progress` snapshots never reach here: settlement waits for `onChanged` / re-checks .
  */
@@ -126,7 +127,7 @@ export function mapDownloadTerminalState(
       otherFailureReason(DOWNLOAD_ERROR_MESSAGES.completedDetailsMissing),
     );
   }
-  if (state.interruptReason === "USER_CANCELED")
+  if ([state.interruptReason, state.error].includes("USER_CANCELED"))
     return err(userAbortReason());
   if (state.error) return err(otherFailureReason(state.error));
   return err(otherFailureReason(DOWNLOAD_ERROR_MESSAGES.interruptedOnChange));
