@@ -19,6 +19,7 @@ import {
   BODY_READ_TIMEOUT_MS,
   httpError,
   abortedError,
+  networkError,
   otherError,
   readError,
   refusedError,
@@ -535,7 +536,7 @@ async function fetchBytesAttempt(
     if (isAbortError(error)) return err(abortedError());
     if (error instanceof RefusedAddressError) return err(refusedError(error.message));
     return err(
-      otherError(error instanceof Error ? error.message : String(error)),
+      networkError(error instanceof Error ? error.message : String(error)),
     );
   }
 

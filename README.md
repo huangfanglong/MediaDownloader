@@ -37,6 +37,8 @@ downloads run at once, audio language, notifications, the right-click menu and f
   before and after.
 - When a few parts of a stream stay unavailable, the rest is saved and reported as "Saved, but parts
   are missing".
+- A download that loses its connection waits for up to half an hour and goes on where it was. Closing
+  the browser ends it, and so does closing its tab when a site sends the file only to its own page.
 - MP4 output repackages the original video. Re-encoding, where that is not possible, is limited to
   clips of up to 3 minutes. WebM output needs a WebM source.
 

@@ -398,7 +398,7 @@ export const MSG = {
     AbortDownload: "abort_download",
     RevokeBlobUrl: "revoke_blob_url",
   },
-  /** channels 5 / 4 — per-page `BroadcastChannel("injected-<cyrb53(href)>")` (E12/§3.6). */
+  /** channels 5 / 4 — between the two scripts of one page (E12/§3.6). */
   pageBridge: {
     YouTubeRequestVisitorData: "youtube_request_visitor_data",
     YouTubeOnVisitorData: "youtube_on_visitor_data",

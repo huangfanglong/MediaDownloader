@@ -26,17 +26,17 @@ const basePlan: DownloadPlan = {
 };
 
 describe("page relay eligibility", () => {
-  it("accepts a single-source progressive plan with no conversion", () => {
+  it("accepts a single file, also when only its sound is wanted", () => {
     expect(isPageRelayEligible(basePlan)).toBe(true);
+    expect(isPageRelayEligible({ ...basePlan, strategy: "http_strip_audio_jsfetch" })).toBe(true);
+    expect(isPageRelayEligible({ ...basePlan, strategy: "youtube_audio_only" })).toBe(true);
   });
 
-  it("rejects HLS/MPD, two-source, audio-only, and conversion plans", () => {
+  it("rejects playlists and separate tracks", () => {
     expect(isPageRelayEligible({ ...basePlan, strategy: "m3u8_audio_video_one_source" })).toBe(false);
     expect(isPageRelayEligible({ ...basePlan, strategy: "mpd_audio_video_one_source" })).toBe(false);
     expect(isPageRelayEligible({ ...basePlan, strategy: "http_audio_video_two_sources_jsfetch" })).toBe(false);
     expect(isPageRelayEligible({ ...basePlan, url_audio: new URL("https://cdn.test/audio.m4a") })).toBe(false);
-    expect(isPageRelayEligible({ ...basePlan, extension: "mp3" })).toBe(false);
-    expect(isPageRelayEligible({ ...basePlan, output_format: "mkv" })).toBe(false);
   });
 });
 

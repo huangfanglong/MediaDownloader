@@ -61,6 +61,7 @@ describe("panel status presentation", () => {
       statusPresentation([{ ...download("downloading", percent), bitrate: 22_400_000, waiting: reason }], []).detail;
     expect(waiting("no_answer", 38)).toBe("38% · waiting for server");
     expect(waiting("rate_limit", 38)).toBe("38% · paused by server limit");
+    expect(waiting("no_connection", 38)).toBe("38% · waiting for connection");
     expect(waiting("no_answer")).toBe("Waiting for server");
   });
 

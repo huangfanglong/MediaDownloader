@@ -85,9 +85,8 @@ export interface FfmpegRunnerLike {
  * 600 MiB keeps that peak near 1.9 GiB, which a browser worker can still hold. File inputs
  * are mounted through WORKERFS and are not counted. Tests inject a smaller budget.
  *
- * Staged inputs remove the input copy, but FFmpeg still writes its output to MEMFS and the
- * wrapper copies that output back, so very large outputs remain output-memory bound. Streaming
- * the output to OPFS is the next step; until then this budget stays the safety net.
+ * Production mounts its inputs as files and writes the output straight to OPFS (`runToStaging`), so
+ * neither size is limited by memory there. This budget guards the fallback that uses neither.
  */
 export const MAX_FFMPEG_BYTE_INPUT_BYTES = 600 * 1024 * 1024;
 

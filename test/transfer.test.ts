@@ -17,6 +17,7 @@ import {
   withSegmentRetry,
   abortedError,
   httpError,
+  networkError,
   otherError,
   stalledError,
   timeoutError,
@@ -557,7 +558,7 @@ describe("fetchBytes (E12)", () => {
     expect(called).toBe(false);
   });
 
-  it("maps a thrown AbortError to an aborted error and other throws to other", async () => {
+  it("maps a thrown AbortError to an aborted error and other throws to a network error", async () => {
     const abortingFetch: FetchLike = async () => {
       throw new DOMException("aborted", "AbortError");
     };
@@ -569,7 +570,7 @@ describe("fetchBytes (E12)", () => {
       throw new Error("socket reset");
     };
     expect(await fetchBytes(failingFetch, "https://x/")).toEqual(
-      err(otherError("socket reset")),
+      err(networkError("socket reset")),
     );
   });
 });

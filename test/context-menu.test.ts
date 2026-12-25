@@ -161,7 +161,7 @@ describe("context menu lifetime", () => {
     await discoverMp4(gateway, 7, "https://cdn.test/direct.mp4");
     await vi.waitFor(() => expect(menuMediaIds(gateway)).toHaveLength(1));
 
-    gateway.triggerTabUpdated(7, { url: "https://site.test/another-page" });
+    gateway.triggerTabUpdated(7, { url: "https://another-site.test/" });
     await vi.waitFor(() => expect(menuTitles(gateway)).toEqual(["Media Downloader", "No Media"]));
     service.stop();
   });

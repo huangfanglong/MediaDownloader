@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { installContentBridge } from "../src/extension/content-script.js";
+import { joinPageBridge } from "../src/extension/page-bridge.js";
 import { installPageHook, PAGE_ON_MEDIA_HINTS, PAGE_REQUEST_MEDIA_HINTS } from "../src/extension/page-hook.js";
 import { Channel } from "../src/protocol/channels.js";
 import { MSG } from "../src/protocol/messages.js";
 import type { Envelope } from "../src/extension/gateways.js";
 
-function fakeBroadcastChannel() {
+vi.mock("../src/extension/page-bridge.js", () => ({ joinPageBridge: vi.fn() }));
+
+function fakeChannel() {
   const listeners: Array<(event: { data: unknown }) => void> = [];
   const postMessage = vi.fn();
   return {
@@ -42,12 +45,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   document.body.innerHTML = "";
-  delete (globalThis as Record<string, unknown>).BroadcastChannel;
 });
 
 describe("re-detection after idle / alt-tab (regression)", () => {
   it("re-reports the same media periodically instead of suppressing it forever", async () => {
-    const { channel, emit } = fakeBroadcastChannel();
+    const { channel, emit } = fakeChannel();
     const { sent, runtime } = fakeRuntime();
     let now = 1_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -71,7 +73,7 @@ describe("re-detection after idle / alt-tab (regression)", () => {
 
   it("requests fresh hints when playback resumes", () => {
     vi.useFakeTimers();
-    const { channel, postMessage } = fakeBroadcastChannel();
+    const { channel, postMessage } = fakeChannel();
     const { runtime } = fakeRuntime();
     const dispose = installContentBridge(runtime as never, "https://www.youtube.com/watch?v=abc", channel);
     const before = postMessage.mock.calls.length;
@@ -84,25 +86,21 @@ describe("re-detection after idle / alt-tab (regression)", () => {
 
   it("pushes hints from the page hook when a video starts playing", async () => {
     vi.useRealTimers();
-    const fake = fakeBroadcastChannel();
-    (globalThis as Record<string, unknown>).BroadcastChannel = function () {
-      return fake.channel;
-    } as unknown as typeof BroadcastChannel;
+    const { channel, postMessage, emit } = fakeChannel();
+    vi.mocked(joinPageBridge).mockReturnValue(channel);
     delete (globalThis as Record<string, unknown>).__mediaDownloaderHookInstalled;
     installPageHook();
     document.body.innerHTML = `<video src="https://cdn.test/clip.mp4"></video>`;
     document.querySelector("video")?.dispatchEvent(new Event("play", { bubbles: true }));
-    fake.emit({ channel: Channel.FromTrustedInjectedToUntrusted, msg: { name: PAGE_REQUEST_MEDIA_HINTS, data: null } });
+    emit({ channel: Channel.FromTrustedInjectedToUntrusted, msg: { name: PAGE_REQUEST_MEDIA_HINTS, data: null } });
     await new Promise((resolve) => setTimeout(resolve, 1_200));
-    const pushed = fake.postMessage.mock.calls.some(
-      (call) => (call[0] as { msg?: { name?: string } }).msg?.name === PAGE_ON_MEDIA_HINTS,
-    );
-    expect(pushed).toBe(true);
+    const names = postMessage.mock.calls.map(([message]) => (message as { msg?: { name?: string } }).msg?.name);
+    expect(names).toContain(PAGE_ON_MEDIA_HINTS);
   });
 
   it("survives an invalidated extension context without throwing", () => {
     delete (globalThis as Record<string, unknown>).__mediaDownloaderHookInstalled;
-    const { channel, emit } = fakeBroadcastChannel();
+    const { channel, emit } = fakeChannel();
     let calls = 0;
     const runtime = {
       sendMessage: () => {

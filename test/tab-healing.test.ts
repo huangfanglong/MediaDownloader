@@ -2,11 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { bootContentScript } from "../src/extension/content-script.js";
 import type { BrowserGateway } from "../src/extension/gateways.js";
 import { PAGE_ON_MEDIA_HINTS } from "../src/extension/media-hint.js";
+import { joinPageBridge } from "../src/extension/page-bridge.js";
 import { TabHealing } from "../src/extension/tab-healing.js";
-import { Channel, cyrb53 } from "../src/protocol/channels.js";
+import { Channel } from "../src/protocol/channels.js";
 
 const PAGE_URL = "https://page.test/watch";
-const CHANNEL_NAME = `injected-${cyrb53(PAGE_URL)}`;
 const MARKER_KEY = "content_scripts_healed";
 
 interface Listener {
@@ -25,6 +25,10 @@ class SimulatedRuntime {
     if (this.behavior === "invalidated") throw new Error("Extension context invalidated");
     this.messages.push(message);
     return undefined;
+  }
+
+  get listenerCount(): number {
+    return this.listeners.size;
   }
 
   readonly onMessage = {
@@ -82,9 +86,12 @@ function createSimulation(): Simulation {
 }
 
 const disposers: Array<() => void> = [];
-const posters: BroadcastChannel[] = [];
+/** The page and its hook outlive the extension that is reloaded. */
+const pageDocument = new EventTarget();
+const pageHook = joinPageBridge(pageDocument);
 
 function activateRuntime(runtime: SimulatedRuntime): void {
+  Object.defineProperty(globalThis, "document", { value: pageDocument, configurable: true });
   Object.defineProperty(globalThis, "location", {
     value: { href: PAGE_URL },
     configurable: true,
@@ -112,9 +119,7 @@ function expectBridgeAlive(): void {
 }
 
 async function postPageHint(): Promise<void> {
-  const poster = new BroadcastChannel(CHANNEL_NAME);
-  posters.push(poster);
-  poster.postMessage({
+  pageHook.postMessage({
     msg: {
       name: PAGE_ON_MEDIA_HINTS,
       data: { hints: [{ url: "https://cdn.test/clip.mp4", kind: "file" }] },
@@ -132,10 +137,10 @@ function reloadExtension(oldRuntime: SimulatedRuntime, newRuntime: SimulatedRunt
 }
 
 afterEach(() => {
-  for (const poster of posters.splice(0)) poster.close();
   for (const dispose of disposers.splice(0).reverse()) dispose();
   const scope = globalThis as Record<string, unknown>;
   delete scope.chrome;
+  delete scope.document;
   delete scope.location;
   delete scope.__mediaDownloaderContentBridgeInstalled;
   delete scope.__mediaDownloaderBridgePing;
@@ -190,6 +195,36 @@ describe("content bridge self-healing", () => {
     installBridge(runtime);
     expect((globalThis as { __mediaDownloaderBridgePing?: () => boolean }).__mediaDownloaderBridgePing).toBe(firstPing);
     expect(bridgePing()).toBe(true);
+  });
+
+  it("does not put a second bridge next to a live one, not even after an update", async () => {
+    const simulation = createSimulation();
+    simulation.setPageHookInstalled(true);
+    const runtime = new SimulatedRuntime("extension-id");
+    installBridge(runtime);
+    expect(runtime.listenerCount).toBe(1);
+
+    await new TabHealing(simulation.gateway).heal(true);
+
+    expect(simulation.injectedFiles.flat()).toEqual(["page-hook.js", "content-script.js"]);
+    expect(runtime.listenerCount).toBe(1);
+    expectBridgeAlive();
+  });
+
+  it("replaces an orphaned bridge after an update", async () => {
+    const simulation = createSimulation();
+    simulation.setPageHookInstalled(true);
+    const oldRuntime = new SimulatedRuntime("extension-id");
+    const newRuntime = new SimulatedRuntime("extension-id");
+    installBridge(oldRuntime);
+    reloadExtension(oldRuntime, newRuntime);
+
+    await new TabHealing(simulation.gateway).heal(true);
+
+    expect(newRuntime.listenerCount).toBe(1);
+    expectBridgeAlive();
+    await postPageHint();
+    expect(newRuntime.messages.length).toBeGreaterThan(0);
   });
 
   it("heals a tab whose page hook never installed", async () => {

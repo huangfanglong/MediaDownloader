@@ -6,6 +6,7 @@
  *  - `retry.ts`   — attempt/backoff/timeout policy and the proven constants.
  *  - `fetch.ts`   — one HTTP attempt, header sets and DNR session-rule model.
  *  - `stall-watch.ts` — gives up requests that the server leaves hanging, so they can be repeated.
+ *  - `outage.ts`  — how long and how often to ask again while there is no connection.
  *  - `resume.ts`  — one file over several connections, each going on where the last one stopped.
  *  - `host-pace.ts` — how fast a server may be asked, learned from its refusals.
  *  - `limits.ts`  — in-memory body ceilings for what the worker will buffer (segments, tracks).

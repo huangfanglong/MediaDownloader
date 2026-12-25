@@ -57,19 +57,8 @@ export class TabHealing {
                 { world: "MAIN" },
               );
               await this.gateway.scripting.executeFilesInTab(tab.id, ["page-hook.js"], { world: "MAIN" });
-              await this.gateway.scripting.executeInTab(
-                tab.id,
-                () => {
-                  const scope = globalThis as {
-                    __mediaDownloaderContentBridgeInstalled?: boolean;
-                    __mediaDownloaderBridgePing?: () => boolean;
-                  };
-                  delete scope.__mediaDownloaderContentBridgeInstalled;
-                  delete scope.__mediaDownloaderBridgePing;
-                },
-                [],
-                { world: "ISOLATED" },
-              );
+              // This one finds out by itself whether it is needed. After an update of the browser the
+              // tab has a live one already, and two of them would send every page-fed file twice.
               await this.gateway.scripting.executeFilesInTab(tab.id, ["content-script.js"]);
               return true;
             } catch {

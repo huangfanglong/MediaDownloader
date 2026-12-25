@@ -31,10 +31,8 @@ export interface TransferLimits {
    */
   maxRetainedSegmentBytes: number;
   /**
-   * Largest whole track the in-memory mux fallback will fetch (`fetchSourceBytes`).
-   *
-   * Matches `MAX_ADAPTIVE_TRACK_BYTES`, the ceiling the YouTube adapter already applies to adaptive
-   * renditions.
+   * Largest whole track the in-memory mux fallback will fetch (`fetchSourceBytes`). It is
+   * unreachable in production, where tracks of any size are staged and merged as files.
    */
   maxTrackBytes: number;
   /**

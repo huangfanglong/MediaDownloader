@@ -58,7 +58,7 @@ describe("page-context requests", () => {
     ["another host the playlist names", "https://mail.test/inbox.json"],
   ])("let only our own request read %s back, and only in the originating tab", async (_name, segment) => {
     const { context, rules, removed, sent } = build();
-    expect(await context.fetchBytes("d1", segment, "bytes=0-99")).toBe("AAAA");
+    expect(await context.fetchBytes("d1", segment, "bytes=0-99")).toEqual({ base64: "AAAA" });
     expect(rules).toHaveLength(1);
     expect(rules[0]?.condition.tabIds).toEqual([7]);
     expect(removed).toEqual([rules[0]?.id]);
@@ -95,7 +95,7 @@ describe("page-context requests", () => {
       redirects.note({ url: address, tabId: 7, initiator: "https://site.test", redirectUrl: target });
       return { ok: false, error: "TypeError: Failed to fetch", lost: true };
     };
-    expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toBe("BBBB");
+    expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toEqual({ base64: "BBBB" });
     const asked = sent.map((request) => (request.data as { url: string }).url);
     expect(asked.map((url) => url.split("#")[0])).toEqual([...Object.keys(hops), "https://store.test/s1.ts"]);
     // One rule per stop, for exactly that request, and none left over.
@@ -114,6 +114,29 @@ describe("page-context requests", () => {
     expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toBeUndefined();
     expect(sent).toHaveLength(2);
     expect(JSON.stringify(sent)).not.toContain("192.168");
+  });
+
+  it("tell a page that is closed from one that does not answer", async () => {
+    const { redirects } = build();
+    let isOpen = true;
+    const context = new PageContext({
+      redirects,
+      entryFor: () =>
+        ({
+          download_args: planFor("https://cdn.test/show/index.m3u8"),
+          media: { initiator: new URL("https://site.test/watch") },
+          meta: { tab_id: 7 },
+        }) as never,
+      gateway: {
+        network: { updateSessionRules: async () => undefined },
+        runtime: { sendToTab: async () => Promise.reject(new Error("Receiving end does not exist")) },
+        scripting: { executeInTab: async () => Promise.reject(new Error("Cannot access the page")) },
+        tabs: { get: async (id: number) => (isOpen ? { id } : undefined) },
+      } as never,
+    });
+    expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toBeUndefined();
+    isOpen = false;
+    expect(await context.fetchBytes("d1", "https://cdn.test/show/s1.ts")).toEqual({ isPageGone: true });
   });
 
   it("report where a manifest came from in the end", async () => {

@@ -28,6 +28,7 @@ export type RetryErrorKind =
   | "too_large"
   | "refused"
   | "stalled"
+  | "disconnected"
   | "other";
 
 /** What else was arriving when a request was given up: plenty, nothing at all, or hardly anything. */
@@ -55,6 +56,7 @@ export const httpError = (
   message,
 });
 
+/** The request ended without an answer: no network, no server at that address, or a connection that was refused. */
 export const networkError = (message?: string): RetryError => ({
   kind: "network",
   message,
@@ -116,6 +118,23 @@ export const stalledError = (scope: StallScope): RetryError => ({
   message: STALL_MESSAGES[scope],
 });
 
+export const CONNECTION_LOST = "The connection was lost and did not come back";
+/** What to tell the user about a `network` error. The browser says no more than "Failed to fetch". */
+export const SERVER_UNREACHABLE = "The server could not be reached";
+
+/** Nothing more will come: the wait for a lost connection was too long (see outage.ts), or the page is gone. */
+export const disconnectedError = (message = CONNECTION_LOST): RetryError => ({
+  kind: "disconnected",
+  message,
+});
+
+/**
+ * No fault of the request: it got no answer, the answer broke off, or whatever stands in front of the
+ * server said that the server is down. The same request may well succeed later.
+ */
+export const isConnectionError = ({ kind, status = 0 }: RetryError): boolean =>
+  kind === "network" || kind === "read" || kind === "timeout" || (kind === "http" && status >= 500);
+
 export const otherError = (message: string): RetryError => ({
   kind: "other",
   message,
@@ -134,7 +153,7 @@ export const otherError = (message: string): RetryError => ({
  *    would download up to the ceiling four more times and delay the failure the caller must show.
  *  - A `refused` address is refused every time.
  *  - Whoever watches a request asks again by itself when it `stalled`; this error is what is left
- *    when that did not help.
+ *    when that did not help. The same goes for `disconnected`, after a long wait.
  */
 export function isTerminalRetryError(error: RetryError): boolean {
   if (
@@ -142,7 +161,8 @@ export function isTerminalRetryError(error: RetryError): boolean {
     error.kind === "timeout" ||
     error.kind === "too_large" ||
     error.kind === "refused" ||
-    error.kind === "stalled"
+    error.kind === "stalled" ||
+    error.kind === "disconnected"
   )
     return true;
   return (

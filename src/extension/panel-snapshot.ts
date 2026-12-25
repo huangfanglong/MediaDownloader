@@ -5,6 +5,7 @@
  * the panel never depends on internal Map/URL/Headers shapes (and can be tested without a DOM).
  */
 import {
+  WAIT_REASONS,
   encryptedMediaMessage,
   type MediaItem,
   type PlaylistEntry,
@@ -506,7 +507,7 @@ function parseDownloadRow(value: unknown): PanelDownloadRow | undefined {
   const bitrate = asFiniteNumber(value.bitrate);
   const mediaHash = asString(value.media_hash);
   const tabId = asFiniteNumber(value.tab_id);
-  const { waiting } = value;
+  const waiting = WAIT_REASONS.find((reason) => reason === value.waiting);
   return {
     download_id: downloadId,
     status,
@@ -515,7 +516,7 @@ function parseDownloadRow(value: unknown): PanelDownloadRow | undefined {
     ...(percent !== undefined ? { percent } : {}),
     ...(fetched !== undefined ? { fetched_bytes_count: fetched } : {}),
     ...(bitrate !== undefined ? { bitrate } : {}),
-    ...(waiting === "rate_limit" || waiting === "no_answer" ? { waiting } : {}),
+    ...(waiting !== undefined ? { waiting } : {}),
   };
 }
 

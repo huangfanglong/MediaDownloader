@@ -45,10 +45,12 @@ export interface WorkerClientOptions {
   onLateOutcome?: (outcome: TransferOutcome) => void;
   /** Fetch a manifest text in the page context when the worker request is blocked there. */
   onFetchText?: (request: { download_id: string; url: string }) => Promise<PageText | undefined>;
-  /** Fetch a media segment in the page context as base64 when the worker request is blocked. */
-  onFetchBytes?: (request: PageBytesRequest) => Promise<string | undefined>;
+  /** Fetch a media segment in the page context when the worker request is blocked. */
+  onFetchBytes?: (request: PageBytesRequest) => Promise<PageBytes | undefined>;
   /** Say where a failed request of the worker was redirected to, once that address is checked. */
   onNextStop?: (request: { download_id: string; mark: string }) => Promise<RedirectStep>;
+  /** Give the worker's requests to these servers the headers of the page. */
+  onPrepareHosts?: (request: { download_id: string; origins: string[] }) => Promise<void>;
 }
 
 export interface PageText {
@@ -56,6 +58,9 @@ export interface PageText {
   /** Address it came from in the end; relative addresses in it count from there. */
   url: string;
 }
+
+/** The segment, or that there is no page any more that could fetch it. */
+export type PageBytes = { base64: string } | { isPageGone: true };
 
 export interface PageBytesRequest {
   download_id: string;
@@ -90,6 +95,7 @@ export class WorkerClient {
   private readonly onFetchText?: WorkerClientOptions["onFetchText"];
   private readonly onFetchBytes?: WorkerClientOptions["onFetchBytes"];
   private readonly onNextStop?: WorkerClientOptions["onNextStop"];
+  private readonly onPrepareHosts?: WorkerClientOptions["onPrepareHosts"];
   private readonly pending = new Map<string, PendingDownload>();
   private ready = false;
   private preparing?: Promise<void>;
@@ -104,6 +110,7 @@ export class WorkerClient {
     this.onFetchText = options.onFetchText;
     this.onFetchBytes = options.onFetchBytes;
     this.onNextStop = options.onNextStop;
+    this.onPrepareHosts = options.onPrepareHosts;
     this.listen();
   }
 
@@ -303,9 +310,16 @@ export class WorkerClient {
   /** Answer a question the worker cannot answer itself; false when `name` is not one. */
   private answer(name: string | undefined, data: unknown): boolean {
     const question = data as
-      | { request_id?: unknown; download_id?: unknown; url?: unknown; range?: unknown; mark?: unknown }
+      | {
+          request_id?: unknown;
+          download_id?: unknown;
+          url?: unknown;
+          range?: unknown;
+          mark?: unknown;
+          origins?: unknown;
+        }
       | undefined;
-    const { request_id, download_id, url, range, mark } = question ?? {};
+    const { request_id, download_id, url, range, mark, origins } = question ?? {};
     const reply = (result: string, value: Promise<object | undefined> | undefined): void => {
       const unavailable = { ok: false, error: "page fetch unavailable" };
       void Promise.resolve(value)
@@ -325,9 +339,7 @@ export class WorkerClient {
         if (isComplete && typeof url === "string") {
           reply(
             RELAY_MESSAGES.WorkerFetchBytesResult,
-            this.onFetchBytes?.({ download_id, url, ...(typeof range === "string" ? { range } : {}) }).then(
-              (base64) => (base64 === undefined ? undefined : { base64 }),
-            ),
+            this.onFetchBytes?.({ download_id, url, ...(typeof range === "string" ? { range } : {}) }),
           );
         }
         return true;
@@ -336,6 +348,15 @@ export class WorkerClient {
           reply(
             RELAY_MESSAGES.WorkerNextStopResult,
             this.onNextStop?.({ download_id, mark }).then((step) => ({ step })),
+          );
+        }
+        return true;
+      case RELAY_MESSAGES.WorkerHostsRequest:
+        if (isComplete && Array.isArray(origins)) {
+          const names = origins.filter((origin): origin is string => typeof origin === "string");
+          reply(
+            RELAY_MESSAGES.WorkerHostsResult,
+            this.onPrepareHosts?.({ download_id, origins: names }).then(() => ({})),
           );
         }
         return true;

@@ -17,6 +17,8 @@ export const REBUILD_MESSAGES = {
   SessionSnapshot: "session_snapshot",
   /** content → service (channel 1): the page reported which media is focused/playing. */
   MediaFocus: "media_focus",
+  /** content → service (channel 0): the tab shows a page that was loaded anew, or an earlier one again. */
+  PageOpened: "page_opened",
 } as const;
 
 export interface RebuildEnvelope {
@@ -62,6 +64,8 @@ export function makePrewarmWorkerEnvelope(): RebuildEnvelope {
 export const RELAY_MESSAGES = {
   MediaStreamRequest: "media_stream_request",
   MediaStreamChunk: "media_stream_chunk",
+  /** Nothing arrives in the page at the moment, and why. */
+  MediaStreamWaiting: "media_stream_waiting",
   MediaStreamEnd: "media_stream_end",
   MediaStreamError: "media_stream_error",
   WorkerRelayStart: "relay_start",
@@ -76,6 +80,9 @@ export const RELAY_MESSAGES = {
   /** Worker asks the service why a request of its own failed, in case it was redirected. */
   WorkerNextStopRequest: "next_stop_request",
   WorkerNextStopResult: "next_stop_result",
+  /** Worker asks the service to give its requests to further servers the page's headers. */
+  WorkerHostsRequest: "prepare_hosts_request",
+  WorkerHostsResult: "prepare_hosts_result",
   /** Service → content script request to fetch a manifest with page credentials. */
   MediaPlaylistRequest: "media_playlist_request",
   /** Service → content script request to fetch a media segment with page credentials. */

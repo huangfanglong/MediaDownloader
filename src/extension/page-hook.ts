@@ -1,10 +1,6 @@
 /**
- * MAIN-world page hook: extracts media hints from the page and answers requests over the per-page
- * BroadcastChannel.
- *
- * Evidence: the shipped `injected/*_untrusted.js` scripts use exactly this bridge — a
- * `BroadcastChannel("injected-<cyrb53(location.href)>")`, speaking channels 4/5 — to hand page
- * state (player config, manifest text, ids) to the extension.
+ * MAIN-world page hook: extracts media hints from the page and hands them to the content script of
+ * the same document, when that asks for them and when something starts to play (see page-bridge.ts).
  *
  * Strategy:
  *  1. YouTube gets a real adapter: the InnerTube player API is called **from the page context**
@@ -14,7 +10,7 @@
  *  2. Other sites: DOM sources, inline JSON, well-known player globals, resource timeline.
  *  3. SABR/UMP endpoints are filtered out — a GET against them returns a protocol blob, not media.
  */
-import { Channel, injectedHrefChannel } from "../protocol/channels.js";
+import { Channel } from "../protocol/channels.js";
 import { parsePlaylist } from "../manifests/hls.js";
 import { probeMpegTsVideoSize } from "../manifests/ts-probe.js";
 import { isSafeManifestChildUrl } from "../transfer/url-safety.js";
@@ -35,6 +31,7 @@ import {
 } from "./media-hint.js";
 import { instagramAssetKey, unescapeJson } from "./page-adapter-utils.js";
 import { collectBilibiliApiHints, bilibiliDashHints } from "./page-bilibili.js";
+import { joinPageBridge, type PageBridge } from "./page-bridge.js";
 import {
   collectInlineDashHints,
   collectInstagramHints,
@@ -1025,7 +1022,7 @@ export function applyFocusToHints(hints: PageMediaHint[], focusUrls: readonly st
   return { hints, focusActive: true, focusedUrls: focusedUrlsFor() };
 }
 
-let pageChannel: BroadcastChannel | undefined;
+let pageChannel: PageBridge | undefined;
 let hintPushTimer: ReturnType<typeof setTimeout> | undefined;
 let hintRequestGeneration = 0;
 
@@ -1044,7 +1041,7 @@ export function installPageHook(): void {
   if (globalScope.__mediaDownloaderHookInstalled) return;
   globalScope.__mediaDownloaderHookInstalled = true;
 
-  const channel = new BroadcastChannel(injectedHrefChannel(globalThis.location?.href ?? ""));
+  const channel = joinPageBridge(document);
   channel.addEventListener("message", (event) => {
     const envelope = event.data as { msg?: { name?: string }; channel?: number };
     if (envelope?.channel !== Channel.FromTrustedInjectedToUntrusted) return;
@@ -1064,7 +1061,7 @@ export function installPageHook(): void {
   });
 }
 
-async function respondWithHints(channel: BroadcastChannel): Promise<void> {
+async function respondWithHints(channel: PageBridge): Promise<void> {
   const generation = ++hintRequestGeneration;
   const pageUrl = globalThis.location?.href ?? "";
   try {
@@ -1099,7 +1096,6 @@ async function respondWithHints(channel: BroadcastChannel): Promise<void> {
 if (
   typeof process === "undefined" &&
   typeof document !== "undefined" &&
-  typeof BroadcastChannel === "function" &&
   typeof globalThis.location?.href === "string"
 ) {
   try {

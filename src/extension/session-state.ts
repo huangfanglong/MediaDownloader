@@ -127,6 +127,16 @@ function redactHeaders(headers: Headers): Headers {
   return redacted;
 }
 
+/** Cookies are not missed: requests carry the browser's own ones. */
+const needsCredentials = (headers: Headers): boolean =>
+  [...headers.keys()].some((name) => isCredentialHeader(name) && !/cookie/u.test(name));
+
+const redactMedia = (media: MediaItem): MediaItem => ({
+  ...media,
+  sent_headers: redactHeaders(media.sent_headers),
+  ...(needsCredentials(media.sent_headers) ? { lacks_credentials: true } : {}),
+});
+
 export interface ReconciledSession {
   session: SessionState;
   /** Downloads that belonged to the previous worker lifetime and cannot be resumed. */
@@ -163,15 +173,13 @@ export function redactSessionForStorage(session: SessionState): SessionState {
     downloading.set(id, {
       ...entry,
       download_args: { ...entry.download_args, headers: redactHeaders(entry.download_args.headers) },
-      media: { ...entry.media, sent_headers: redactHeaders(entry.media.sent_headers) },
+      media: redactMedia(entry.media),
     });
   }
   const discovered = new Map<number, TabDiscovered>();
   for (const [tabId, tab] of session.discovered) {
     const media = new Map<string, MediaItem>();
-    for (const [hash, item] of tab.media) {
-      media.set(hash, { ...item, sent_headers: redactHeaders(item.sent_headers) });
-    }
+    for (const [hash, item] of tab.media) media.set(hash, redactMedia(item));
     discovered.set(tabId, { ...tab, media });
   }
   return { ...session, downloading, discovered };

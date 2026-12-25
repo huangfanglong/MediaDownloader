@@ -222,6 +222,8 @@ interface SendHeadersRecord {
 interface TabRegistry {
   media: Map<string, MediaItem>;
   fifo: boolean;
+  /** What was found or reported again since the page changed its address. */
+  current?: Set<MediaItem>;
 }
 
 /** Per-initiator fragment-stream bookkeeping for the burst gate. */
@@ -259,6 +261,17 @@ function playsUrl(item: MediaItem, url: URL): boolean {
   );
 }
 
+/**
+ * Use the headers of a newer report about the same media. The ones of a page replace no others: it
+ * cannot know what its player sent along, and without a sign-in the download would be refused.
+ */
+function adoptHeaders(target: MediaItem, source: MediaItem): void {
+  if (target.has_seen_headers === true && source.has_seen_headers !== true) return;
+  target.sent_headers = source.sent_headers;
+  if (source.has_seen_headers === true) target.has_seen_headers = true;
+  delete target.lacks_credentials;
+}
+
 /** Fill in descriptive fields `target` does not have yet. */
 function describeFrom(target: MediaItem, source: MediaItem): void {
   target.title ??= source.title;
@@ -267,6 +280,8 @@ function describeFrom(target: MediaItem, source: MediaItem): void {
   target.rendered_height ??= source.rendered_height;
   target.estimated_bitrate ??= source.estimated_bitrate;
 }
+
+const manifestUrlOf = (item: MediaItem): string | undefined => (item.master_url ?? item.url)?.href;
 
 /** Render a printable URL from a parsed URL for use in hashes/keys. */
 function hrefOf(url: URL | undefined): string | undefined {
@@ -441,7 +456,7 @@ export class DiscoveryEngine {
       type: "m3u8",
       hash: directMediaHash(canonicalUrl), // provisional; replaced when manifestText is attached (D27)
       is_youtube: false,
-      sent_headers: this.replayHeaders(event.requestId),
+      ...this.seenHeaders(event.requestId),
       initiator,
       url: canonicalUrl,
       demuxer: audioOnly ? "mp3" : "mp4",
@@ -466,7 +481,7 @@ export class DiscoveryEngine {
       type: "mpd_playlist",
       hash: directMediaHash(mediaUrl), // provisional; replaced when manifestText is attached (D27)
       is_youtube: false,
-      sent_headers: this.replayHeaders(event.requestId),
+      ...this.seenHeaders(event.requestId),
       initiator,
       master_url: mediaUrl,
       playlist: [],
@@ -494,7 +509,7 @@ export class DiscoveryEngine {
       type: "m3u8",
       hash: directMediaHash(mediaUrl), // provisional; replaced when manifestText is attached (D27)
       is_youtube: false,
-      sent_headers: this.replayHeaders(event.requestId),
+      ...this.seenHeaders(event.requestId),
       initiator,
       url: mediaUrl,
       demuxer: "mp4",
@@ -601,7 +616,7 @@ export class DiscoveryEngine {
       type: "http_playlist",
       hash: directMediaHash(mediaUrl), // D27
       is_youtube: false,
-      sent_headers: this.replayHeaders(event.requestId),
+      ...this.seenHeaders(event.requestId),
       initiator,
       playlist: [entry],
       libav_demuxer: descriptor.libavDemuxer,
@@ -645,9 +660,11 @@ export class DiscoveryEngine {
   /** The row a page hint is already covered by because its URL redirected there. */
   absorbRedirectedHint(hint: MediaItem, tabId: number): MediaItem | undefined {
     if ((hint.playlist?.length ?? 0) > 1) return undefined;
-    for (const existing of this.tabs.get(tabId)?.media.values() ?? []) {
+    const tab = this.tabs.get(tabId);
+    for (const existing of tab?.media.values() ?? []) {
       if (existing.requested_url === undefined || !playsUrl(hint, existing.requested_url)) continue;
       describeFrom(existing, hint);
+      tab?.current?.add(existing);
       return existing;
     }
     return undefined;
@@ -695,6 +712,8 @@ export class DiscoveryEngine {
       const known = tab.media.get(canonicalHash);
       if (known !== undefined) {
         known.former_hash = hash;
+        adoptHeaders(known, item);
+        tab.current?.add(known);
         return known;
       }
       item.former_hash = hash;
@@ -747,9 +766,23 @@ export class DiscoveryEngine {
     return [...this.tabs.keys()];
   }
 
-  /** Navigation/tab-close eviction: drop everything discovered for the tab (D32). */
-  clearTab(tabId: number): void {
+  /** Navigation/tab-close eviction (D32): drop what was discovered for the tab, or did so before `time`. */
+  clearTab(tabId: number, time = Number.POSITIVE_INFINITY): void {
+    const media = this.tabs.get(tabId)?.media ?? EMPTY_MEDIA_MAP;
+    const newer = [...media].filter(([, item]) => item.discovery_timestamp_ms >= time);
+    const fifo = this.tabs.get(tabId)?.fifo ?? false;
     this.tabs.delete(tabId);
+    if (newer.length > 0) this.tabs.set(tabId, { media: new Map(newer), fifo });
+  }
+
+  /**
+   * The page changed its address by itself. That can be a jump to its comments, a nicer name for the
+   * page, or the next video of a site that never loads a second page. So what was found stays until
+   * the new address has media of its own; then goes what was not reported again.
+   */
+  turnPage(tabId: number): void {
+    const tab = this.tabs.get(tabId);
+    if (tab !== undefined) tab.current = new Set();
   }
 
   /** `dismiss_media` / `remove_media` equivalent: drop one item from a tab (D34). */
@@ -760,6 +793,11 @@ export class DiscoveryEngine {
   /** `Eu` (D15): replay the request headers recorded for `requestId`; empty when unknown. */
   replayHeaders(requestId: string): Headers {
     return headersFromPairs(this.sendHeaders.get(requestId)?.headers);
+  }
+
+  private seenHeaders(requestId: string): Pick<MediaItem, "sent_headers" | "has_seen_headers"> {
+    const isKnown = this.sendHeaders.has(requestId);
+    return { sent_headers: this.replayHeaders(requestId), ...(isKnown ? { has_seen_headers: true } : {}) };
   }
 
   /**
@@ -819,14 +857,16 @@ export class DiscoveryEngine {
    * the same tracks on every player response, while the adapter hash stays stable).
    */
   refreshExternal(item: MediaItem, tabId: number): boolean {
-    const existing = this.tabs.get(tabId)?.media.get(item.hash);
+    const tab = this.tabs.get(tabId);
+    const existing = tab?.media.get(item.hash);
     if (!existing) return false;
+    tab?.current?.add(existing);
     if (item.url !== undefined) existing.url = item.url;
     if (item.master_url !== undefined) existing.master_url = item.master_url;
     // An adapter refresh often carries only a fresh URL; never erase a playlist that the
     // manifest layer already enriched, or every refresh triggers another enrichment/probe.
     if (item.playlist !== undefined) existing.playlist = item.playlist;
-    existing.sent_headers = item.sent_headers;
+    adoptHeaders(existing, item);
     if (item.thumbnail_url !== undefined) existing.thumbnail_url = item.thumbnail_url;
     if (item.preview_url !== undefined) existing.preview_url = item.preview_url;
     if (item.hls_url !== undefined) existing.hls_url = item.hls_url;
@@ -853,16 +893,19 @@ export class DiscoveryEngine {
       };
       this.tabs.set(tabId, tab);
     }
-    if (tab.media.has(item.hash)) return; // dedupe by hash is a no-op, no field merge (D31)
-    if (!this.accepts(item, tab.media)) return;
+    const known = tab.media.get(item.hash);
+    if (known !== undefined) {
+      // Dedupe by hash merges no fields (D31), but the page may have reported it before the network.
+      if (known !== item) adoptHeaders(known, item);
+      tab.current?.add(known);
+      return;
+    }
+    if (!this.accepts(item, tab)) return;
     this.insert(item, tab);
   }
 
   /** `Vy` (D30): cross-item accept-filter evaluated against the tab's live map. */
-  private accepts(
-    item: MediaItem,
-    media: ReadonlyMap<string, MediaItem>,
-  ): boolean {
+  private accepts(item: MediaItem, { media, current }: TabRegistry): boolean {
     const initiator = item.initiator;
     if (initiator && this.flag("BLOCK_MEDIA_DETECTION", initiator.hostname))
       return false;
@@ -872,7 +915,7 @@ export class DiscoveryEngine {
       initiator !== undefined &&
       this.flag("FIFO_DISCOVERED_WEBSITES", initiator.hostname);
     if (!isPlaylistish && !isFifo) {
-      const hasPlaylistItem = [...media.values()].some(
+      const hasPlaylistItem = [...(current ?? media.values())].some(
         (existing) =>
           existing.type === "m3u8_playlist" ||
           existing.type === "mpd_playlist" ||
@@ -892,10 +935,10 @@ export class DiscoveryEngine {
       for (const existing of media.values()) {
         if (existing.type !== "m3u8_playlist" || !existing.playlist) continue;
         for (const entry of existing.playlist) {
-          if (entry.av?.audio && entry.av.audio.href === item.url.href)
-            return false;
-          if (entry.av?.video && entry.av.video.href === item.url.href)
-            return false;
+          const isCovered = [entry.av?.audio, entry.av?.video].some((url) => url && url.href === item.url?.href);
+          if (!isCovered) continue;
+          current?.add(existing); // its player is at work
+          return false;
         }
       }
     }
@@ -904,13 +947,30 @@ export class DiscoveryEngine {
 
   /** `Vx` (D31): insert plus supersede rules, then FIFO trim for bounded sites. */
   private insert(item: MediaItem, tab: TabRegistry): void {
+    this.dropLeftBehind(item, tab);
     tab.media.set(item.hash, item);
+    tab.current?.add(item);
     // A DASH candidate only supersedes direct media after its manifest actually parses.
     if (!(item.type === "mpd_playlist" && (item.playlist?.length ?? 0) === 0)) {
       this.supersede(item, tab);
     }
     if (tab.fifo) this.trimFifo(tab.media);
     else this.trimType(item.type, tab.media);
+  }
+
+  /** The page's new address has media of its own, see `turnPage`. */
+  private dropLeftBehind(item: MediaItem, tab: TabRegistry): void {
+    const { media, current } = tab;
+    if (current === undefined) return;
+    // A playlist that was read has another hash than the same one when it is requested again.
+    const url = manifestUrlOf(item);
+    const same = url === undefined ? undefined : [...media.values()].find((other) => manifestUrlOf(other) === url);
+    if (same !== undefined) {
+      current.add(same);
+      return;
+    }
+    for (const [hash, other] of media) if (!current.has(other)) media.delete(hash);
+    delete tab.current;
   }
 
   /** Drop the oldest items of one type once a tab holds too many of them. */

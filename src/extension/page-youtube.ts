@@ -160,8 +160,6 @@ function formatCounts(json: YouTubePlayerResponse): {
   };
 }
 
-const MAX_ADAPTIVE_TRACK_BYTES = 512 * 1024 * 1024;
-
 export function hintsFromYouTubePlayerResponse(json: YouTubePlayerResponse): PageMediaHint[] {
   const streaming = json.streamingData;
   const direct = <Format extends { url?: string }>(formats: Format[] | undefined): Format[] =>
@@ -189,10 +187,6 @@ export function hintsFromYouTubePlayerResponse(json: YouTubePlayerResponse): Pag
   const candidates = families.flatMap((family) =>
     adaptive
       .filter((format) => family.video.test(format.mimeType ?? "") && family.codec.test(format.mimeType ?? ""))
-      .filter((format) => {
-        const size = declaredTrackSize(format);
-        return size === 0 || size <= MAX_ADAPTIVE_TRACK_BYTES;
-      })
       .map((format) => ({ format, demuxer: family.demuxer, audio: family.audio })),
   );
   candidates.sort(

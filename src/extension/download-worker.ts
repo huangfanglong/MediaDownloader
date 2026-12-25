@@ -58,6 +58,7 @@ import {
 } from "../transfer/fetch.js";
 import { HostPace } from "../transfer/host-pace.js";
 import { resolveTransferLimits, type TransferLimits } from "../transfer/limits.js";
+import { Outage } from "../transfer/outage.js";
 import {
   convertArgs,
   defaultVendorBase,
@@ -84,7 +85,11 @@ import { normalizeMediaOutputExtension } from "../transfer/sniff.js";
 import { StallWatch, type WatchedRequest } from "../transfer/stall-watch.js";
 import {
   DEFAULT_SEGMENT_CONCURRENCY,
+  SERVER_UNREACHABLE,
   abortedError,
+  disconnectedError,
+  isConnectionError,
+  networkError,
   otherError,
   isTerminalRetryError,
   withRetry,
@@ -93,7 +98,7 @@ import {
   type RetryError,
 } from "../transfer/retry.js";
 import { isSafeManifestChildUrl, isSafeSegmentUrl } from "../transfer/url-safety.js";
-import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import { PAGE_GONE, isPageRelayEligible } from "../transfer/relay-policy.js";
 import { BoundedCache } from "./bounded-cache.js";
 import { fetchAdapter } from "./fetch-adapter.js";
 import {
@@ -120,6 +125,15 @@ const MAX_KNOWN_SERVERS = 100;
 
 /** Time a server has to show that it still answers at all. */
 const ALIVE_CHECK_TIMEOUT_MS = 10_000;
+
+/** Lost connections after which a request that still fails is itself to blame. */
+const MAX_OUTAGES = 5;
+
+/** Servers of one download that get the page's headers. */
+const MAX_DRESSED_SERVERS = 50;
+
+/** With separate audio: where in the percentage the video ends. Its playlists do not tell their sizes. */
+const VIDEO_PERCENT = 90;
 
 /** Largest whole file accepted in reply to a byte-range segment request that ignored the range. */
 const MAX_UNRANGED_FILE_BYTES = 16 * 1024 * 1024;
@@ -162,13 +176,17 @@ interface ActiveDownload {
 
 /** The service answers after two seconds at the latest, see redirects.ts. */
 const NEXT_STOP_TIMEOUT_MS = 5_000;
+const HOSTS_TIMEOUT_MS = 5_000;
 
 /** Messages that answer a question of the worker. */
 const ANSWERS: ReadonlySet<string> = new Set([
   RELAY_MESSAGES.WorkerFetchTextResult,
   RELAY_MESSAGES.WorkerFetchBytesResult,
   RELAY_MESSAGES.WorkerNextStopResult,
+  RELAY_MESSAGES.WorkerHostsResult,
 ]);
+
+const PAGE_IS_GONE = Symbol("the page is gone");
 
 /** Text of a playlist and the address it finally came from, where relative addresses in it start. */
 interface PlaylistText {
@@ -176,11 +194,13 @@ interface PlaylistText {
   url: URL;
 }
 
-/** One line about a failed request. A refusal is a complete sentence already. */
-function failureText(error: RetryError, prefix = ""): string {
-  if (error.kind === "refused" && error.message !== undefined) return error.message;
+/** One line about a failed request. A refusal and a lost connection are complete sentences already. */
+function failureText(error: RetryError, { prefix = "", address = "" } = {}): string {
+  const { kind, message } = error;
+  if ((kind === "refused" || kind === "disconnected") && message !== undefined) return message;
+  if (kind === "network") return SERVER_UNREACHABLE;
   const status = error.status !== undefined ? ` ${error.status}` : "";
-  return `${prefix}${error.kind}${status}: ${error.message ?? "download failed"}`;
+  return `${prefix}${kind}${status}: ${message ?? "download failed"}${address === "" ? "" : ` (${address})`}`;
 }
 
 /** A finished staged file plus the metadata the transfer paths need. */
@@ -217,12 +237,55 @@ function impossibleFormat(plan: DownloadPlan): string | undefined {
     : "WebM output needs a WebM source; choose a WebM quality or keep Auto";
 }
 
+/**
+ * Without a requested format this strategy has nothing to convert: the plan's extension is the
+ * server's own description of the file. Comparing it with the demuxer name sent plain .mov and .3gp
+ * files through FFmpeg (or into an error) just because the two differ.
+ */
+const isSavedAsIs = (plan: DownloadPlan): boolean =>
+  plan.output_format === undefined && plan.strategy === TransferStrategy.HttpAudioVideoOneSource;
+
+/** The container of the plan's source, by all that is known before it arrives. */
+const expectedExtension = (plan: DownloadPlan): string =>
+  isSavedAsIs(plan) ? plan.extension : (plan.source_demuxer ?? extensionForUrl(plan.url) ?? plan.extension ?? "bin");
+
+/** Stage a single file. Its first bytes tell the container, which servers often name wrong. */
+async function stageFirstBytes(
+  root: OpfsRoot,
+  downloadId: string,
+  expected: string,
+  bytes: Uint8Array,
+): Promise<{ staged: StagedFile; extension: string }> {
+  const sniffed = normalizeMediaOutputExtension(expected, bytes, true);
+  // Same spelling as assembled HLS streams: `.ts` is also a source-code extension.
+  const extension = sniffed === "ts" ? "m2ts" : sniffed;
+  return { staged: await createStagedFile(root, `${downloadId}.${extension}`), extension };
+}
+
 /** What the steps of one transfer share. */
 interface TransferContext {
+  /** The file of the plan, when somebody else has fetched it. */
+  relayed?: StagedTransfer;
   /** Collects why the output is not the whole media. */
   gaps: IncompleteReason[];
   /** The plan's own playlist when it was already read to resolve the plan. */
   playlist?: PlaylistText;
+  /** The last request that was answered as it should be. Asking again shows whether the server is there. */
+  delivered?: { url: string; range?: string; headers: Headers };
+  /** Set while the connection is looked after; whoever misses it waits for the same answer. */
+  reconnecting?: Promise<Connection>;
+  /** Servers whose requests carry the page's headers. */
+  dressed: Set<string>;
+}
+
+/** After a request without an answer: others get one, or do again after a while, or never did. */
+type Connection = "fine" | "back" | "lost";
+
+/** The part of a download that one of its playlists is. */
+interface TrackShare {
+  fromPercent: number;
+  toPercent: number;
+  bytesBefore: number;
 }
 
 /** One reason of each kind for the whole file; the counts of its tracks are added up. */
@@ -262,10 +325,13 @@ function noteOmitted(
 export class DownloadWorker {
   private readonly deps: DownloadWorkerDeps;
   private readonly active = new Map<string, ActiveDownload>();
-  /** In-progress page-relay transfers (chunks streamed from a content script). */
+  /** Files that the service or a page is fetching and passing on. */
   private readonly relay = new Map<string, {
-    staged: StagedFile;
     plan: DownloadPlan;
+    root: OpfsRoot;
+    /** The expected container, and the real one once something has arrived. */
+    extension: string;
+    staged?: StagedFile;
     bytes: number;
     totalBytes?: number;
   }>();
@@ -363,7 +429,10 @@ export class DownloadWorker {
       }
       if (envelope.msg.name === MSG.worker.AbortDownload) {
         const data = envelope.msg.data as { download_id: string };
-        this.active.get(data.download_id)?.controller.abort();
+        const stop = (): void => this.active.get(data.download_id)?.controller.abort();
+        stop();
+        // The last bytes of a relayed file may still be in the queue, and its conversion comes after them.
+        this.enqueueRelay(async () => stop());
         return;
       }
       if (envelope.msg.name === MSG.worker.RevokeBlobUrl) {
@@ -382,11 +451,16 @@ export class DownloadWorker {
       this.post(MSG.worker.DownloadError, { download_id: "unknown", error: String(error) }, Channel.FromWorkerToService);
       return;
     }
+    await this.execute(plan);
+  }
+
+  /** Carry out a plan and report how it ended. `relayed` is its file, when somebody else has fetched it. */
+  private async execute(plan: DownloadPlan, relayed?: StagedTransfer): Promise<void> {
     const controller = new AbortController();
     this.active.set(plan.download_id, { controller, lastProgressAt: 0 });
-    this.emitProgress(plan.download_id, { status: "downloading" });
+    if (relayed === undefined) this.emitProgress(plan.download_id, { status: "downloading" });
     try {
-      const outcome = await this.runPlan(plan, controller.signal);
+      const outcome = await this.runPlan(plan, controller.signal, relayed);
       if (outcome.tag === "Ok") {
         this.emitProgress(plan.download_id, { status: "finalizing" });
         this.post(MSG.worker.DownloadResult, outcome.value, Channel.FromWorkerToService);
@@ -426,15 +500,11 @@ export class DownloadWorker {
       this.post(MSG.worker.DownloadError, { download_id: "unknown", error: String(error) }, Channel.FromWorkerToService);
       return;
     }
-    if (!isPageRelayEligible(plan)) {
-      this.post(
-        MSG.worker.DownloadError,
-        {
-          download_id: plan.download_id,
-          error: "page relay supports only single-source progressive downloads",
-        },
-        Channel.FromWorkerToService,
-      );
+    const refusal = isPageRelayEligible(plan)
+      ? impossibleFormat(plan)
+      : "page relay supports only single-source progressive downloads";
+    if (refusal !== undefined) {
+      this.post(MSG.worker.DownloadError, { download_id: plan.download_id, error: refusal }, Channel.FromWorkerToService);
       return;
     }
     try {
@@ -443,9 +513,7 @@ export class DownloadWorker {
         this.post(MSG.worker.DownloadError, { download_id: plan.download_id, error: "staging unavailable" }, Channel.FromWorkerToService);
         return;
       }
-      const extension = plan.extension || "mp4";
-      const staged = await createStagedFile(root, `${plan.download_id}.${extension}`);
-      this.relay.set(plan.download_id, { staged, plan, bytes: 0 });
+      this.relay.set(plan.download_id, { plan, root, extension: expectedExtension(plan), bytes: 0 });
       this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: 0 });
     } catch (error) {
       this.post(
@@ -463,6 +531,11 @@ export class DownloadWorker {
     if (!entry) return;
     const chunk = payload.data instanceof Uint8Array ? payload.data : new Uint8Array(payload.data as ArrayBufferLike);
     try {
+      if (entry.staged === undefined) {
+        const first = await stageFirstBytes(entry.root, payload.download_id, entry.extension, chunk);
+        entry.staged = first.staged;
+        entry.extension = first.extension;
+      }
       await entry.staged.append(chunk);
       entry.bytes += chunk.byteLength;
       if (typeof payload.total_bytes === "number" && Number.isFinite(payload.total_bytes) && payload.total_bytes > 0) {
@@ -476,7 +549,7 @@ export class DownloadWorker {
       });
     } catch (error) {
       this.relay.delete(payload.download_id);
-      await entry.staged.abort().catch(() => undefined);
+      await entry.staged?.abort().catch(() => undefined);
       this.post(
         MSG.worker.DownloadError,
         { download_id: payload.download_id, error: String(error) },
@@ -494,7 +567,7 @@ export class DownloadWorker {
     try {
       if (entry.totalBytes !== undefined && entry.bytes !== entry.totalBytes) {
         const detail = `relayed response ended at ${entry.bytes} of ${entry.totalBytes} bytes`;
-        await entry.staged.abort().catch(() => undefined);
+        await entry.staged?.abort().catch(() => undefined);
         this.post(
           MSG.worker.DownloadError,
           { download_id: payload.download_id, error: detail },
@@ -502,10 +575,10 @@ export class DownloadWorker {
         );
         return;
       }
-      if (entry.bytes < MIN_OUTPUT_BYTES) {
+      if (entry.staged === undefined || entry.bytes < MIN_OUTPUT_BYTES) {
         const detail = `relayed response too small (${entry.bytes} bytes)`;
         console.warn("[media-downloader] relay too small", detail);
-        await entry.staged.abort().catch(() => undefined);
+        await entry.staged?.abort().catch(() => undefined);
         this.post(
           MSG.worker.DownloadError,
           { download_id: payload.download_id, error: detail },
@@ -514,25 +587,10 @@ export class DownloadWorker {
         return;
       }
       const finished = await entry.staged.finish();
-      this.emitProgress(payload.download_id, { status: "finalizing", fetched_bytes_count: entry.bytes });
-      this.post(
-        MSG.worker.DownloadResult,
-        {
-          download_id: payload.download_id,
-          internal_filename: finished.filename,
-          internal_bloburl: finished.blobUrl,
-          output_extension: entry.plan.extension || "mp4",
-          ending_reason: {
-            user_abort: false,
-            e4XX_5XX_failure: false,
-            percentage_incomplete: false,
-            other_failure: false,
-          },
-        },
-        Channel.FromWorkerToService,
-      );
+      // Not waited for: a conversion can take minutes, and the queue also serves the other relays.
+      void this.execute(entry.plan, { ...finished, extension: entry.extension, totalBytes: entry.bytes });
     } catch (error) {
-      await entry.staged.abort().catch(() => undefined);
+      await entry.staged?.abort().catch(() => undefined);
       this.post(
         MSG.worker.DownloadError,
         { download_id: payload.download_id, error: String(error) },
@@ -546,7 +604,9 @@ export class DownloadWorker {
     if (payload.download_id === undefined) return;
     const entry = this.relay.get(payload.download_id);
     this.relay.delete(payload.download_id);
-    if (entry) await entry.staged.abort().catch(() => undefined);
+    await entry?.staged?.abort().catch(() => undefined);
+    // It may have arrived already and be in conversion.
+    this.active.get(payload.download_id)?.controller.abort();
     this.post(
       MSG.worker.DownloadError,
       { download_id: payload.download_id, error: "aborted" },
@@ -610,18 +670,17 @@ export class DownloadWorker {
   /**
    * Stream a direct response into OPFS and return the finished file.
    *
-   * Plain saves use {@link streamDirect}; conversions use the returned File as a WORKERFS input
-   * so the whole source never has to sit in memory (nor in FFmpeg's memory filesystem).
+   * Conversions use the returned File as a WORKERFS input, so the whole source never has to sit in
+   * memory (nor in FFmpeg's memory filesystem).
    */
   private async stageDirectTransfer(
     root: OpfsRoot,
     plan: DownloadPlan,
     headers: Headers,
-    sourceExtension: string,
     signal?: AbortSignal,
   ): Promise<Result<StagedTransfer, string>> {
     const fetchImpl = this.fetchFor(plan.download_id);
-    let extension = sourceExtension;
+    let extension = expectedExtension(plan);
     let staged: StagedFile | undefined;
     let total = 0;
     const plannedSize = plan.size ?? plan.content_length;
@@ -638,10 +697,7 @@ export class DownloadWorker {
     };
     const onChunk = async (chunk: Uint8Array): Promise<void> => {
       if (staged === undefined) {
-        extension = normalizeMediaOutputExtension(extension, chunk, true);
-        // Same spelling as assembled HLS streams: `.ts` is also a source-code extension.
-        if (extension === "ts") extension = "m2ts";
-        staged = await createStagedFile(root, `${plan.download_id}.${extension}`);
+        ({ staged, extension } = await stageFirstBytes(root, plan.download_id, extension, chunk));
       }
       await staged.append(chunk);
       total += chunk.byteLength;
@@ -650,8 +706,8 @@ export class DownloadWorker {
     const onTotalSize = (size: number): void => {
       totalSize = size;
     };
-    const onWaiting = (): void => {
-      this.emitProgress(plan.download_id, { ...downloadingProgress(total), waiting: "no_answer" });
+    const onWaiting = (waiting: WaitReason): void => {
+      this.emitProgress(plan.download_id, { ...downloadingProgress(total), waiting });
     };
     const captureOrigin =
       plan.headers_origin !== undefined && plan.headers_origin !== ""
@@ -671,7 +727,7 @@ export class DownloadWorker {
         });
         if (ranged.tag === "Err") {
           if (staged !== undefined) await staged.abort().catch(() => undefined);
-          return err(failureText(ranged.error, "ranged "));
+          return err(failureText(ranged.error, { prefix: "ranged " }));
         }
       } else {
         const directUrl = plan.url.href;
@@ -693,7 +749,7 @@ export class DownloadWorker {
         }
         if (fetched.tag === "Err") {
           if (staged !== undefined) await staged.abort().catch(() => undefined);
-          return err(`${failureText(fetched.error)} (${directUrl})`);
+          return err(failureText(fetched.error, { address: directUrl }));
         }
       }
       if (total < MIN_OUTPUT_BYTES || staged === undefined) {
@@ -709,32 +765,10 @@ export class DownloadWorker {
     }
   }
 
-  /** Stage a direct download without retaining a second complete copy in memory. */
-  private async streamDirect(
-    root: OpfsRoot,
-    plan: DownloadPlan,
-    headers: Headers,
-    sourceExtension: string,
-    signal?: AbortSignal,
-  ): Promise<Result<TransferOutcome, string>> {
-    const staged = await this.stageDirectTransfer(root, plan, headers, sourceExtension, signal);
-    if (staged.tag === "Err") return staged;
-    this.emitProgress(plan.download_id, { status: "finalizing", fetched_bytes_count: staged.value.totalBytes });
-    return ok({
-      download_id: plan.download_id,
-      internal_filename: staged.value.filename,
-      internal_bloburl: staged.value.blobUrl,
-      output_extension: staged.value.extension,
-      ending_reason: {
-        user_abort: false,
-        e4XX_5XX_failure: false,
-        percentage_incomplete: false,
-        other_failure: false,
-      },
-    } as TransferOutcome);
-  }
-
-  /** Stream one adaptive track into OPFS; it becomes a WORKERFS input for the merge. */
+  /**
+   * Stream one adaptive track into OPFS; it becomes a WORKERFS input for the merge. `isUnderway`
+   * tells that another track is there already, which a lost connection must not cost.
+   */
   private async stageSourceTrack(
     fetchImpl: FetchLike,
     root: OpfsRoot,
@@ -744,6 +778,7 @@ export class DownloadWorker {
     nameBase: string,
     onProgress?: TrackProgress,
     captureOrigin = url.origin,
+    isUnderway = false,
   ): Promise<Result<StagedTransfer, string>> {
     const scopedHeaders = scopedHeadersFor(url.href, captureOrigin, headers);
     const extension = extensionForUrl(url) ?? "bin";
@@ -755,7 +790,7 @@ export class DownloadWorker {
     }
     let total = 0;
     let totalSize: number | undefined;
-    const onWaiting = (): void => onProgress?.(total, totalSize, "no_answer");
+    const onWaiting = (reason: WaitReason): void => onProgress?.(total, totalSize, reason);
     const onChunk = async (chunk: Uint8Array): Promise<void> => {
       await staged.append(chunk);
       total += chunk.byteLength;
@@ -765,6 +800,7 @@ export class DownloadWorker {
         const ranged = await fetchRanged(fetchImpl, url, scopedHeaders, {
           signal,
           redirect: "error",
+          isUnderway,
           onWaiting,
           onChunk,
           onBytes: (fetched, reportedTotal) => {
@@ -774,7 +810,7 @@ export class DownloadWorker {
         });
         if (ranged.tag === "Err") {
           await staged.abort();
-          return err(failureText(ranged.error, "ranged "));
+          return err(failureText(ranged.error, { prefix: "ranged " }));
         }
       } else {
         const fetched = await fetchResumable(
@@ -783,6 +819,7 @@ export class DownloadWorker {
           { headers: scopedHeaders },
           {
             signal,
+            isUnderway,
             onWaiting,
             onChunk: async (chunk) => {
               await onChunk(chunk);
@@ -960,17 +997,25 @@ export class DownloadWorker {
     }
   }
 
-  /** Execute one plan into a staged file and a blob URL. */
-  async runPlan(plan: DownloadPlan, signal?: AbortSignal): Promise<Result<TransferOutcome, string>> {
-    const gaps: IncompleteReason[] = [];
-    let playlist: PlaylistText | undefined;
+  /** Execute one plan into a staged file and a blob URL. `relayed` is its file if that is there already. */
+  async runPlan(
+    plan: DownloadPlan,
+    signal?: AbortSignal,
+    relayed?: StagedTransfer,
+  ): Promise<Result<TransferOutcome, string>> {
+    const context: TransferContext = {
+      relayed,
+      gaps: [],
+      // The service sees to the addresses of the plan by itself.
+      dressed: new Set([plan.url, plan.url_audio].flatMap((url) => url?.origin ?? [])),
+    };
     if (isHlsStrategy(plan.strategy) && plan.url_audio === undefined) {
       const resolved = await this.resolveHlsPlan(plan, signal);
       if (resolved.tag === "Err") return resolved;
-      ({ plan, playlist } = resolved.value);
+      ({ plan, playlist: context.playlist } = resolved.value);
     }
-    const result = await this.transferPlan(plan, signal, { gaps, playlist });
-    const incomplete = mergeGaps(gaps);
+    const result = await this.transferPlan(plan, signal, context);
+    const incomplete = mergeGaps(context.gaps);
     return result.tag === "Ok" && incomplete.length > 0
       ? ok({ ...result.value, incomplete })
       : result;
@@ -1050,7 +1095,7 @@ export class DownloadWorker {
 
     let bytes = new Uint8Array();
     // Produced (source) extension; plan.extension is the *requested* target and may differ.
-    let extension = plan.source_demuxer ?? extensionForUrl(plan.url) ?? plan.extension ?? "bin";
+    let extension = expectedExtension(plan);
     let duration: number | undefined = typeof plan.duration === "number" ? plan.duration : undefined;
     /** Staged source kept for the conversion step below instead of being saved as-is. */
     let conversionInput: ConversionInput | undefined;
@@ -1161,6 +1206,7 @@ export class DownloadWorker {
             `${plan.download_id}-audio`,
             reportSourceProgress(1),
             captureOrigin,
+            true,
           );
           if (audioStaged.tag === "Err") {
             await this.cleanupStagedTransfer(root, videoStaged.value);
@@ -1283,12 +1329,14 @@ export class DownloadWorker {
         const videoAssembled = await this.assembleHls(plan, headers, signal, context, {
           ...streamBase,
           suffix: "-video",
+          share: { fromPercent: 0, toPercent: VIDEO_PERCENT, bytesBefore: 0 },
         });
         if (videoAssembled.tag === "Err") return videoAssembled;
         const audioPlan = { ...plan, url: plan.url_audio };
         const audioAssembled = await this.assembleHls(audioPlan, headers, signal, context, {
           ...streamBase,
           suffix: "-audio",
+          share: { fromPercent: VIDEO_PERCENT, toPercent: 100, bytesBefore: videoAssembled.value.totalBytes },
         });
         if (audioAssembled.tag === "Err") {
           await videoAssembled.value.staged?.abort();
@@ -1449,35 +1497,20 @@ export class DownloadWorker {
     } else {
       const targetFormat = plan.output_format ?? plan.muxer ?? plan.extension;
       desiredFormat = targetFormat;
-      // Without a requested format this strategy has nothing to convert: the plan's extension is
-      // the server's own description of the file. Comparing it with the demuxer name sent plain
-      // .mov and .3gp files through FFmpeg (or into an error) just because the two differ.
-      const saveAsIs =
-        plan.output_format === undefined && plan.strategy === TransferStrategy.HttpAudioVideoOneSource;
-      // With a requested format the comparison has to wait for the sniffed container below: the
-      // server may have called an AAC file "mp3", and the user would get that instead of an MP3.
-      if (saveAsIs || (plan.output_format === undefined && targetFormat === extension)) {
-        return this.streamDirect(root, plan, headers, saveAsIs ? plan.extension : extension, signal);
-      }
-      // Conversion requested: stage the source, then hand FFmpeg the mounted File so the whole
+      const needsNoConversion =
+        isSavedAsIs(plan) || (plan.output_format === undefined && targetFormat === extension);
+      // The file is staged either way. A conversion hands it to FFmpeg as a mounted File, so the whole
       // download never has to sit in memory as a byte array.
-      const staged = await this.stageDirectTransfer(root, plan, headers, extension, signal);
+      const staged =
+        context.relayed === undefined
+          ? await this.stageDirectTransfer(root, plan, headers, signal)
+          : ok(context.relayed);
       if (staged.tag === "Err") return staged;
       extension = staged.value.extension;
-      if (targetFormat === extension) {
-        this.emitProgress(plan.download_id, { status: "finalizing", fetched_bytes_count: staged.value.totalBytes });
-        return ok({
-          download_id: plan.download_id,
-          internal_filename: staged.value.filename,
-          internal_bloburl: staged.value.blobUrl,
-          output_extension: extension,
-          ending_reason: {
-            user_abort: false,
-            e4XX_5XX_failure: false,
-            percentage_incomplete: false,
-            other_failure: false,
-          },
-        } as TransferOutcome);
+      // With a requested format it is the sniffed container that counts: the server may have called an
+      // AAC file "mp3", and the user would get that instead of an MP3.
+      if (needsNoConversion || targetFormat === extension) {
+        return ok(this.stagedOutcome(plan, staged.value, extension));
       }
       conversionInput = {
         name: staged.value.filename,
@@ -1639,7 +1672,7 @@ export class DownloadWorker {
     headers: Headers,
     signal: AbortSignal | undefined,
     context: TransferContext,
-    stream?: { root: OpfsRoot; downloadId: string; suffix?: string },
+    stream?: { root: OpfsRoot; downloadId: string; suffix?: string; share?: TrackShare },
   ): Promise<Result<{
     bytes: Uint8Array;
     extension: string;
@@ -1657,10 +1690,23 @@ export class DownloadWorker {
     const known = context.playlist;
     // The playlist text read while resolving the plan belongs to the first assembly only.
     context.playlist = undefined;
+    const { fromPercent, toPercent, bytesBefore } = stream?.share ?? { fromPercent: 0, toPercent: 100, bytesBefore: 0 };
+    let fetchedBytes = 0;
+    const reportWaiting = (waiting: WaitReason): void => {
+      this.emitProgress(plan.download_id, {
+        status: "downloading",
+        fetched_bytes_count: bytesBefore + fetchedBytes,
+        waiting,
+      });
+    };
+    if (known === undefined) await this.dress(plan.download_id, context, [plan.url.href], signal);
     const playlistResult =
       known !== undefined
         ? ok(known)
-        : await this.fetchPlaylistText(plan.download_id, plan.url, captureOrigin, headers, signal);
+        : await this.fetchPlaylistText(plan.download_id, plan.url, captureOrigin, headers, signal, {
+            context,
+            onWaiting: reportWaiting,
+          });
     if (playlistResult.tag === "Err") {
       // fetchPlaylistText now returns "user_abort" for aborted requests
       return err(playlistResult.error);
@@ -1720,6 +1766,7 @@ export class DownloadWorker {
         return err(`Segment ${refusedTarget(segmentUrl)} refused by URL-safety gate`);
       }
     }
+    await this.dress(plan.download_id, context, descriptors.map(({ url }) => url), signal);
 
     // Scope credential-bearing headers by origin: same-origin segments get captured headers,
     // cross-origin segments (legitimate CDN pattern) get empty headers. Precompute once, reuse in loop.
@@ -1740,7 +1787,6 @@ export class DownloadWorker {
       : await createStagedFile(stream.root, `${stream.downloadId}${stream.suffix ?? ""}.${extension}`);
     const concurrency = plan.throttle ? THROTTLED_SEGMENT_CONCURRENCY : SEGMENT_CONCURRENCY;
     const chunks: Array<Uint8Array | null | undefined> = new Array(annotatedDescriptors.length);
-    let fetchedBytes = 0;
     let failed = 0;
     let settledSegments = 0;
     /**
@@ -1817,15 +1863,16 @@ export class DownloadWorker {
     // the worker's assigned index; otherwise the reported percentage can jump and fall back.
     const reportSegmentProgress = (): void => {
       settledSegments += 1;
+      const done = settledSegments / annotatedDescriptors.length;
       this.emitProgress(plan.download_id, {
         status: "downloading",
-        fetched_bytes_count: fetchedBytes,
+        fetched_bytes_count: bytesBefore + fetchedBytes,
         ...(typeof parsed.duration === "number"
           ? {
               percent: {
                 is_known: true,
                 value: percentFromRatio(
-                  settledSegments / annotatedDescriptors.length,
+                  (fromPercent + done * (toPercent - fromPercent)) / 100,
                   IN_PROGRESS_PERCENT_MAX,
                 ),
               },
@@ -1834,34 +1881,16 @@ export class DownloadWorker {
       });
     };
 
-    const reportWaiting = (waiting: WaitReason): void => {
-      this.emitProgress(plan.download_id, { status: "downloading", fetched_bytes_count: fetchedBytes, waiting });
-    };
-
     const fetchImpl = this.fetchFor(plan.download_id);
     const watch = new StallWatch({ onSilence: () => reportWaiting("no_answer") });
 
-    /** The segment that arrived last. */
-    let delivered: AnnotatedDescriptor | undefined;
     /** While nothing arrives: does the server still send what it has sent before? */
     const isServerAlive = async (): Promise<boolean> => {
-      if (delivered === undefined) return false;
-      const { url, range, requestHeaders: headers } = delivered;
-      const known = await fetchBytes(
-        fetchImpl,
-        url,
-        { headers, ...(range === undefined ? {} : { range }) },
-        {
-          signal: over.controller.signal,
-          redirect: "error",
-          stopAfterBytes: 1,
-          timeoutMs: ALIVE_CHECK_TIMEOUT_MS,
-        },
-      );
-      if (known.tag === "Ok") return true;
-      const { status = 0 } = known.error;
-      return status >= 400 && status < 500 && status !== 429;
+      const status = await this.statusOfDelivered(plan.download_id, context, over.controller.signal);
+      return status !== undefined && status < 500 && status !== 429;
     };
+    const throughOutages = <T>(request: () => Promise<Result<T, RetryError>>): Promise<Result<T, RetryError>> =>
+      this.throughOutages(request, plan.download_id, context, reportWaiting, over.controller.signal);
 
     /** The servers of this stream, and how many segments each still has to deliver. */
     const servers = new Map<string, { pace: HostPace; segmentsLeft: number }>();
@@ -1944,6 +1973,10 @@ export class DownloadWorker {
             ? ok({ ...result.value, bytes: part.value })
             : err(otherError(`segment range rejected: ${part.error}`));
         };
+        const noteDelivery = (): void => {
+          const { url, range, requestHeaders } = descriptor;
+          context.delivered = { url, headers: requestHeaders, ...(range === undefined ? {} : { range }) };
+        };
         let forbiddenReplies = 0;
         let stalls = 0;
         /** Stalls that this segment is to blame for, and not the server as a whole. */
@@ -1955,7 +1988,7 @@ export class DownloadWorker {
             try {
               const result = await watch.run(stalls, fetchSegment);
               if (result.tag === "Ok") {
-                delivered = descriptor;
+                noteDelivery();
                 pace.accept(turn);
                 return result;
               }
@@ -1991,8 +2024,25 @@ export class DownloadWorker {
             }
           }
         };
-        let response = await (async () => {
-          const first = await fetchSegmentPaced();
+        const fetchSegmentInPage = async (): Promise<Awaited<ReturnType<typeof fetchSegment>>> => {
+          const viaPage = await this.requestPageBytes(
+            plan.download_id,
+            descriptor.url,
+            descriptor.range,
+            over.controller.signal,
+          );
+          // A stream that needed its page before cannot go on without it.
+          if (viaPage === PAGE_IS_GONE && pageSegmentFallbacks > 0) return err(disconnectedError(PAGE_GONE));
+          if (typeof viaPage !== "string") return err(networkError("the page did not get it, either"));
+          noteDelivery();
+          pageSegmentFallbacks += 1;
+          if (pageSegmentFallbacks === 1) {
+            console.info("[media-downloader] fetching blocked media segments through the page context");
+          }
+          return ok({ bytes: decodeBase64(viaPage), status: 200 });
+        };
+        const response = await (async () => {
+          const first = await throughOutages(fetchSegmentPaced);
           if (
             first.tag === "Err" &&
             (first.error.kind === "aborted" || signal?.aborted || fatal !== undefined)
@@ -2012,7 +2062,10 @@ export class DownloadWorker {
               describeSegmentTarget(descriptor.url),
             );
           }
-          if (first.tag === "Err" && (isRateLimitFailure(first.error) || first.error.kind === "refused")) {
+          if (
+            first.tag === "Err" &&
+            (isRateLimitFailure(first.error) || ["refused", "disconnected"].includes(first.error.kind))
+          ) {
             return first;
           }
           if (
@@ -2024,25 +2077,12 @@ export class DownloadWorker {
               first.error.status === 403 ||
               first.error.status === 416)
           ) {
-            const viaPage = await this.requestPageBytes(
-              plan.download_id,
-              descriptor.url,
-              descriptor.range,
-              over.controller.signal,
-            );
-            if (viaPage !== undefined) {
-              pageSegmentFallbacks += 1;
-              if (pageSegmentFallbacks === 1) {
-                console.info(
-                  "[media-downloader] fetching blocked media segments through the page context",
-                );
-              }
-              return ok({ bytes: decodeBase64(viaPage), status: 200 });
-            }
+            const viaPage = await throughOutages(fetchSegmentInPage);
+            if (viaPage.tag === "Ok" || viaPage.error.kind === "disconnected") return viaPage;
           }
           if (first.tag === "Ok") return first;
           if (first.error.kind === "aborted" || first.error.kind === "too_large") return first;
-          return withSegmentRetry(fetchSegmentPaced, over.controller.signal);
+          return withSegmentRetry(() => throughOutages(fetchSegmentPaced), over.controller.signal);
         })();
         if (
           response.tag === "Err" &&
@@ -2058,8 +2098,8 @@ export class DownloadWorker {
             throw new Error(fatal);
           }
           // A stream that leads into the user's network is refused as a whole, like one that names
-          // such an address outright.
-          if (response.error.kind === "refused") {
+          // such an address outright. Without a connection no other segment would arrive, either.
+          if (response.error.kind === "refused" || response.error.kind === "disconnected") {
             fatal = failureText(response.error);
             throw new Error(fatal);
           }
@@ -2190,6 +2230,90 @@ export class DownloadWorker {
     });
   }
 
+  /** Status of a request that was answered before, made once more; undefined without an answer. */
+  private async statusOfDelivered(
+    downloadId: string,
+    { delivered }: TransferContext,
+    signal: AbortSignal | undefined,
+  ): Promise<number | undefined> {
+    if (delivered === undefined) return undefined;
+    const { url, range, headers } = delivered;
+    const answer = await fetchBytes(
+      this.fetchFor(downloadId),
+      url,
+      // The browser may still have this answer, but it is the server that is asked for.
+      { headers, cache: "no-store", ...(range === undefined ? {} : { range }) },
+      { signal, redirect: "error", stopAfterBytes: 1, timeoutMs: ALIVE_CHECK_TIMEOUT_MS },
+    );
+    return answer.tag === "Ok" ? answer.value.status : answer.error.status;
+  }
+
+  /**
+   * Find out why a request got no answer. When nothing else does, either, it is the connection, and
+   * this waits until there is one again. A download that has not received anything yet cannot tell.
+   */
+  private reconnect(
+    downloadId: string,
+    context: TransferContext,
+    onWaiting: (reason: WaitReason) => void,
+    signal: AbortSignal | undefined,
+  ): Promise<Connection> {
+    const lookAfter = async (): Promise<Connection> => {
+      const outage = new Outage(onWaiting);
+      for (let connection: Connection = "fine"; ; connection = "back") {
+        if (context.delivered === undefined || signal?.aborted) return "fine";
+        const status = await this.statusOfDelivered(downloadId, context, signal);
+        if (status !== undefined && status < 500) return connection;
+        if (!(await outage.wait(signal))) return "lost";
+      }
+    };
+    context.reconnecting ??= lookAfter().finally(() => {
+      context.reconnecting = undefined;
+    });
+    return context.reconnecting;
+  }
+
+  /** Make a request again for as long as it only fails because the connection is gone. */
+  private async throughOutages<T>(
+    request: () => Promise<Result<T, RetryError>>,
+    downloadId: string,
+    context: TransferContext,
+    onWaiting: (reason: WaitReason) => void,
+    signal: AbortSignal | undefined,
+  ): Promise<Result<T, RetryError>> {
+    for (let outages = 0; ; outages += 1) {
+      const result = await request();
+      if (result.tag === "Ok" || !isConnectionError(result.error) || outages >= MAX_OUTAGES) return result;
+      const connection = await this.reconnect(downloadId, context, onWaiting, signal);
+      if (connection === "lost") return err(disconnectedError());
+      if (connection === "fine") return result;
+    }
+  }
+
+  /**
+   * Have the service give the requests to these servers the page's headers, like the page's own
+   * player sends them. A server that looks at them refused every segment once without them, and the
+   * page had to fetch it instead.
+   */
+  private async dress(
+    downloadId: string,
+    { dressed }: TransferContext,
+    urls: readonly string[],
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const origins = [...new Set(urls.map((url) => new URL(url).origin))]
+      .filter((origin) => !dressed.has(origin))
+      .slice(0, Math.max(0, MAX_DRESSED_SERVERS - dressed.size));
+    if (origins.length === 0) return;
+    for (const origin of origins) dressed.add(origin);
+    await this.ask(
+      RELAY_MESSAGES.WorkerHostsRequest,
+      { download_id: downloadId, origins },
+      HOSTS_TIMEOUT_MS,
+      signal,
+    );
+  }
+
   private paceOf(host: string): HostPace {
     let pace = this.paces.get(host);
     if (pace === undefined) {
@@ -2208,6 +2332,8 @@ export class DownloadWorker {
     captureOrigin: string,
     headers: Headers,
     signal?: AbortSignal,
+    /** Given once the download has begun, so that a lost connection is waited for. */
+    underway?: { context: TransferContext; onWaiting: (reason: WaitReason) => void },
   ): Promise<Result<PlaylistText, string>> {
     // A playlist this transfer was pointed at obeys the segment policy: unsafe URLs are refused
     // before any request, and captured credentials never leave the origin they were captured for.
@@ -2243,12 +2369,20 @@ export class DownloadWorker {
       onPause: () => this.emitProgress(downloadId, { status: "downloading", waiting: "rate_limit" }),
     });
     try {
-      let response = await withRetry(fetchOnce, {
-        ...MANIFEST_RETRY_POLICY,
-        isTerminal: (error) => isLimited(error) || isTerminalRetryError(error),
-        signal,
-      });
-      if (response.tag === "Err" && !["aborted", "refused", "too_large"].includes(response.error.kind)) {
+      const fetchRepeatedly = (): ReturnType<typeof fetchBytes> =>
+        withRetry(fetchOnce, {
+          ...MANIFEST_RETRY_POLICY,
+          isTerminal: (error) => isLimited(error) || isTerminalRetryError(error),
+          signal,
+        });
+      let response =
+        underway === undefined
+          ? await fetchRepeatedly()
+          : await this.throughOutages(fetchRepeatedly, downloadId, underway.context, underway.onWaiting, signal);
+      if (
+        response.tag === "Err" &&
+        !["aborted", "refused", "too_large", "disconnected"].includes(response.error.kind)
+      ) {
         // Some CDNs reject extension-originated requests but accept the page's own fetch.
         const viaPage = await this.requestPagePlaylist(downloadId, url.href, signal);
         if (viaPage !== undefined) {
@@ -2272,7 +2406,7 @@ export class DownloadWorker {
       }
       const { kind, status, message = "manifest fetch failed" } = response.error;
       if (kind === "aborted") return err("user_abort");
-      if (kind === "refused") return err(failureText(response.error));
+      if (["refused", "disconnected", "network"].includes(kind)) return err(failureText(response.error));
       return err(kind === "http" && status !== undefined ? `${message} (HTTP ${status})` : message);
     } finally {
       leaveServer();
@@ -2325,13 +2459,14 @@ export class DownloadWorker {
     href: string,
     range: string | undefined,
     signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<string | typeof PAGE_IS_GONE | undefined> {
     const answer = await this.ask(
       RELAY_MESSAGES.WorkerFetchBytesRequest,
       { download_id: downloadId, url: href, ...(range === undefined ? {} : { range }) },
       30_000,
       signal,
     );
+    if (answer.isPageGone === true) return PAGE_IS_GONE;
     return typeof answer.base64 === "string" ? answer.base64 : undefined;
   }
 

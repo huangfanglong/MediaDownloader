@@ -98,6 +98,10 @@ export interface MediaItem {
   is_youtube: boolean;
   /** Request headers captured for the response; replayed on manifest/segment fetches. */
   sent_headers: Headers;
+  /** They were seen on a request. A page that reports media only knows its own address. */
+  has_seen_headers?: boolean;
+  /** Some of them were credentials, which are not kept when the service worker stops. */
+  lacks_credentials?: boolean;
   /** Page/player URL that caused the request. */
   initiator?: URL;
   /** Manifest URL for `m3u8_playlist` / `mpd_playlist`. */
@@ -262,8 +266,9 @@ export interface DownloadProgress {
   waiting?: WaitReason;
 }
 
-/** Why a running download stands still: the server refuses more requests for now, or is silent. */
-export type WaitReason = "rate_limit" | "no_answer";
+/** Why a running download stands still: the server refuses more requests for now, is silent, or cannot be reached. */
+export const WAIT_REASONS = ["rate_limit", "no_answer", "no_connection"] as const;
+export type WaitReason = (typeof WAIT_REASONS)[number];
 
 /**
  * Minimum gap between `downloading` progress updates: the 2 Hz budget promised above.

@@ -24,15 +24,10 @@ export type ChannelValue = (typeof Channel)[keyof typeof Channel];
 /** BroadcastChannel shared by the service worker and the download worker. */
 export const WORKER_SERVICE_CHANNEL = "worker_service";
 
-/** Prefix for the per-page channel that joins the isolated and page worlds. */
-export const INJECTED_CHANNEL_PREFIX = "injected-";
-
 /**
- * cyrb53, the 53-bit string hash used by the page-world bridge scripts.
+ * cyrb53, a 53-bit string hash.
  *
- * The shipped scripts derive the per-URL channel name as
- * `injected-${cyrb53(window.location.href)}`. Reproduced so both worlds agree on the channel
- * name and so behaviour/domain/media hashes match the shipped ruleset; numeric parity is
+ * Reproduced so that behaviour/domain/media hashes match the shipped ruleset; numeric parity is
  * asserted in test/protocol.test.ts.
  *
  * IMPORTANT: the artifact uses seed constants `3735928559` (0xDEADBEEF) and `1103547991`
@@ -55,9 +50,4 @@ export function cyrb53(input: string, seed = 0): number {
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return 4294967296 * (2097151 & h2) + (h1 >>> 0);
-}
-
-/** Channel name joining the isolated-world script and page-world script for one page URL. */
-export function injectedHrefChannel(href: string): string {
-  return `${INJECTED_CHANNEL_PREFIX}${cyrb53(href)}`;
 }

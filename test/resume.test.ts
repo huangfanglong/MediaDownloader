@@ -36,7 +36,7 @@ const fileHost = (more: (request: HostRequest, index: number) => Delivery | unde
   });
 };
 
-async function download(host: ReturnType<typeof fakeHost>, withinMs = 20 * 60_000) {
+async function download(host: ReturnType<typeof fakeHost>, withinMs = 60 * 60_000) {
   const received: number[] = [];
   const onWaiting = vi.fn();
   const running = fetchResumable(host.fetchImpl, FILM, {}, {
@@ -113,13 +113,37 @@ describe("fetchResumable", () => {
     expect(received).toEqual(FILE);
   });
 
-  it("does not try for ever", async () => {
-    const { result, seconds } = await download(
-      fileHost((_, index) => (index === 1 ? { breakAt: 5_000 } : { status: 503 })),
-    );
-    expect(result).toMatchObject({ tag: "Err", error: { kind: "http", status: 503 } });
-    expect(seconds).toBeGreaterThan(290);
-    expect(seconds).toBeLessThan(330);
+  it.each([
+    ["is not there any more", { isUnreachable: true }, { kind: "disconnected" }],
+    ["stays down", { status: 503 }, { kind: "http", status: 503 }],
+  ])("gives up after half an hour when the server %s", async (_name, answer, error) => {
+    const { result, seconds } = await download(fileHost((_, index) => (index === 1 ? { breakAt: 5_000 } : answer)));
+    expect(result).toMatchObject({ tag: "Err", error });
+    expect(seconds).toBeGreaterThan(29 * 60);
+    expect(seconds).toBeLessThan(32 * 60);
+  });
+
+  it("does not count the time a computer was asleep", async () => {
+    let connections = 0;
+    const host = fileHost((_, index) => {
+      connections = index;
+      return index === 1 ? { breakAt: 5_000 } : index < 6 ? { isUnreachable: true } : undefined;
+    });
+    const received: number[] = [];
+    const running = fetchResumable(host.fetchImpl, FILM, {}, { onChunk: (chunk) => void received.push(...chunk) });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(connections).toBeGreaterThan(1);
+    vi.setSystemTime(Date.now() + 8 * 3_600_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await running).tag).toBe("Ok");
+    expect(Uint8Array.from(received)).toEqual(FILE);
+  });
+
+  it("says why it waits", async () => {
+    const reasonsFor = async (trouble: Delivery): Promise<unknown[]> =>
+      (await download(fileHost((_, index) => (index === 1 ? { breakAt: 5_000 } : index < 5 ? trouble : undefined)))).onWaiting.mock.calls.flat();
+    expect(new Set(await reasonsFor({ isUnreachable: true }))).toEqual(new Set(["no_connection"]));
+    expect(new Set(await reasonsFor({ status: 429 }))).toEqual(new Set(["rate_limit"]));
   });
 
   it.each([
@@ -178,11 +202,14 @@ describe("fetchResumable", () => {
     expect(ranges.length).toBe(1);
   });
 
-  it("leaves the first error to the caller as long as nothing has arrived", async () => {
-    const { result, ranges } = await download(fileHost(() => ({ status: 403 })));
-    expect(result).toMatchObject({ tag: "Err", error: { kind: "http", status: 403 } });
-    expect(ranges.length).toBe(1);
-  });
+  it.each([[{ status: 403 }], [{ isUnreachable: true }]])(
+    "leaves the first error to the caller as long as nothing has arrived: %o",
+    async (answer) => {
+      const { result, ranges } = await download(fileHost(() => answer));
+      expect(result.tag).toBe("Err");
+      expect(ranges.length).toBe(1);
+    },
+  );
 
   it("stays with a slow connection when the server cannot continue a file", async () => {
     const { result, received, ranges } = await download(

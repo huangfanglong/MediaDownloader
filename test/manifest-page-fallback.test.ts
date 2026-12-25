@@ -57,7 +57,7 @@ describe("manifest page-context fallback", () => {
       },
       onFetchBytes: async ({ url }) => {
         pageBytes.push(url);
-        return Buffer.from(new Uint8Array(1200).fill(3)).toString("base64");
+        return { base64: Buffer.from(new Uint8Array(1200).fill(3)).toString("base64") };
       },
     });
     const plan: DownloadPlan = {

@@ -5,20 +5,23 @@
  * page. In both cases somebody else reads the media and streams it into the worker, which only
  * stages it.
  */
-import type { DownloadPlan, DownloadProgress, TransferOutcome } from "../core/types.js";
+import { WAIT_REASONS, type DownloadPlan, type DownloadProgress, type TransferOutcome, type WaitReason } from "../core/types.js";
 import { IN_PROGRESS_PERCENT_MAX, percentFromBytes } from "../core/progress.js";
 import type { Result } from "../core/option.js";
 import { Channel } from "../protocol/channels.js";
 import { RELAY_MESSAGES } from "../protocol/rebuild-messages.js";
 import { checkedFetch, MAX_REDIRECTS, TOO_MANY_REDIRECTS } from "../transfer/checked-fetch.js";
 import { headersForPlan, scopedHeadersFor, type FetchLike } from "../transfer/fetch.js";
+import { Outage } from "../transfer/outage.js";
 import { checkRangeResponse } from "../transfer/range-integrity.js";
 import { declaredSize, fetchPart } from "../transfer/ranged.js";
-import { isPageRelayEligible } from "../transfer/relay-policy.js";
+import { PAGE_GONE, isPageRelayEligible } from "../transfer/relay-policy.js";
 import { markOf } from "../transfer/request-mark.js";
+import { CONNECTION_LOST, isConnectionError } from "../transfer/retry.js";
 import { StallWatch } from "../transfer/stall-watch.js";
 import type { BrowserGateway, Envelope } from "./gateways.js";
 import type { Redirects } from "./redirects.js";
+import { SilenceTimer } from "./silence-timer.js";
 import { workerErrorMessage, type WorkerClient } from "./worker-client.js";
 
 export interface WorkerRelayDeps {
@@ -32,6 +35,7 @@ export interface WorkerRelayDeps {
 /** Messages a page sends while it streams; each is answered with a verdict. */
 const RELAY_STREAM_MESSAGES: ReadonlySet<string> = new Set([
   RELAY_MESSAGES.MediaStreamChunk,
+  RELAY_MESSAGES.MediaStreamWaiting,
   RELAY_MESSAGES.MediaStreamEnd,
   RELAY_MESSAGES.MediaStreamError,
 ]);
@@ -43,9 +47,18 @@ interface PageRequest {
   downloadId: string;
   tabId?: number;
   frameId?: number;
-  /** The page got no readable answer. A refused redirect looks like that from there. */
+  /** The server wants the page to go somewhere else, which has to be checked first. */
   isLost?: boolean;
+  /** Everything has been handed over; the page is not needed any more. */
+  isComplete?: boolean;
+  /** What went wrong in the page. */
+  error?: string;
+  /** Called with every message: the page is still at work. */
+  onSign?: () => void;
 }
+
+/** A page that says nothing for this long will not go on. It reports even while it waits. */
+const PAGE_SILENCE_MS = 30 * 60_000;
 
 export class WorkerRelay {
   /** Page request id -> the download it feeds and the frame that may feed it. */
@@ -59,7 +72,7 @@ export class WorkerRelay {
    */
   accept(envelope: Envelope, sender: { tab?: { id?: number }; frameId?: number }): boolean {
     const payload = envelope.msg.data as
-      | { request_id?: unknown; data?: unknown; total?: unknown; error?: unknown; lost?: unknown }
+      | { request_id?: unknown; data?: unknown; total?: unknown; error?: unknown; lost?: unknown; reason?: unknown }
       | undefined;
     if (typeof payload?.request_id !== "string") return false;
     const request = this.requests.get(payload.request_id);
@@ -71,6 +84,7 @@ export class WorkerRelay {
       return false;
     }
     const { worker } = this.deps;
+    request.onSign?.();
     switch (envelope.msg.name) {
       case RELAY_MESSAGES.MediaStreamChunk: {
         if (typeof payload.data !== "string") return false;
@@ -82,12 +96,20 @@ export class WorkerRelay {
         );
         return true;
       }
+      case RELAY_MESSAGES.MediaStreamWaiting: {
+        const waiting = WAIT_REASONS.find((reason) => reason === payload.reason);
+        if (waiting === undefined) return false;
+        this.deps.onProgress(request.downloadId, { status: "downloading", waiting });
+        return true;
+      }
       case RELAY_MESSAGES.MediaStreamEnd:
+        request.isComplete = true;
         worker.endRelay(request.downloadId);
         return true;
       case RELAY_MESSAGES.MediaStreamError:
         console.warn("[media-downloader] page relay failed", payload.error);
         request.isLost = payload.lost === true;
+        if (typeof payload.error === "string") request.error = payload.error.replace(/^Error: /u, "").slice(0, 200);
         this.requests.delete(payload.request_id);
         worker.abortRelay(request.downloadId);
         return true;
@@ -146,34 +168,47 @@ export class WorkerRelay {
     let completion: Promise<TransferOutcome>;
     try {
       completion = (
-        await this.open(plan, (progress) =>
-          this.deps.onProgress(plan.download_id, progress),
-        )
+        await this.open(plan, (progress) => {
+          // The worker goes on when the page is done: it may still have to convert the file.
+          request.onSign?.();
+          this.deps.onProgress(plan.download_id, progress);
+        })
       ).completion;
     } catch (error) {
       this.requests.delete(requestId);
       return { tag: "Err", error: workerErrorMessage(error) };
     }
     completion.catch(() => undefined);
-    const timer = setTimeout(() => {
-      console.warn("[media-downloader] page relay timed out");
+    const silence = new SilenceTimer(PAGE_SILENCE_MS, () => {
+      request.error = "The page stopped sending the file";
+      console.warn("[media-downloader] page relay:", request.error);
       this.requests.delete(requestId);
       this.deps.worker.cancel(plan.download_id);
       this.deps.worker.abortRelay(plan.download_id);
-    }, 30 * 60 * 1000);
-    try {
-      await this.deps.runtime.sendToTab(
-        tabId,
-        {
-          msg: {
-            name: RELAY_MESSAGES.MediaStreamRequest,
-            data: { request_id: requestId, url: address },
+    });
+    request.onSign = () => silence.touch();
+    /** Only ever fails, and only when the page is gone before it has handed over everything. */
+    const pageGone = new Promise<never>((_, reject) => {
+      this.deps.runtime
+        .sendToTab(
+          tabId,
+          {
+            msg: {
+              name: RELAY_MESSAGES.MediaStreamRequest,
+              data: { request_id: requestId, url: address },
+            },
+            channel: Channel.FromServiceToInjected,
           },
-          channel: Channel.FromServiceToInjected,
-        },
-        { frameId },
-      );
-      const outcome = await completion;
+          { frameId },
+        )
+        .catch((error: unknown) => {
+          if (request.isComplete === true) return;
+          console.warn("[media-downloader] the page is gone:", workerErrorMessage(error));
+          reject(new Error(PAGE_GONE));
+        });
+    });
+    try {
+      const outcome = await Promise.race([completion, pageGone]);
       return { tag: "Ok", value: outcome };
     } catch (error) {
       // A lost request has closed its relay already. Closing it again would reach the worker late
@@ -182,9 +217,9 @@ export class WorkerRelay {
         this.deps.worker.cancel(plan.download_id);
         this.deps.worker.abortRelay(plan.download_id);
       }
-      return { tag: "Err", error: workerErrorMessage(error) };
+      return { tag: "Err", error: request.error ?? workerErrorMessage(error) };
     } finally {
-      clearTimeout(timer);
+      silence.stop();
       this.requests.delete(requestId);
     }
   }
@@ -208,11 +243,20 @@ export class WorkerRelay {
   ): Promise<Result<TransferOutcome, string>> {
     let completion: Promise<TransferOutcome>;
     try {
-      completion = (await this.open(plan)).completion;
+      completion = (
+        await this.open(plan, (progress) => {
+          // What is fetched is reported below; this is about what the worker does with it afterwards.
+          if (progress.status === "finalizing") this.deps.onProgress(plan.download_id, progress);
+        })
+      ).completion;
     } catch (error) {
       return { tag: "Err", error: workerErrorMessage(error) };
     }
-    completion.catch(() => undefined);
+    /** Set when the worker cannot use the file, so that the rest of it is not fetched for nothing. */
+    let refusal: string | undefined;
+    completion.catch((error: unknown) => {
+      refusal = workerErrorMessage(error);
+    });
     const chunkSize = 2 * 1024 * 1024;
     const total = declaredSize(plan.url);
     const captureOrigin =
@@ -223,18 +267,15 @@ export class WorkerRelay {
     const fetchImpl = checkedFetch(this.deps.fetchImpl, (mark) => this.deps.redirects.next(mark));
     let offset = 0;
     let finished = false;
-    const watch = new StallWatch({
-      onSilence: () => {
-        this.deps.onProgress(plan.download_id, {
-          status: "downloading",
-          fetched_bytes_count: offset,
-          waiting: "no_answer",
-        });
-      },
-    });
+    const reportWaiting = (waiting: WaitReason): void => {
+      this.deps.onProgress(plan.download_id, { status: "downloading", fetched_bytes_count: offset, waiting });
+    };
+    const watch = new StallWatch({ onSilence: () => reportWaiting("no_answer") });
+    const outage = new Outage(reportWaiting);
     try {
       for (let attempt = 0; attempt < 20000; attempt += 1) {
         if (signal.aborted) return { tag: "Err", error: "user_abort" };
+        if (refusal !== undefined) return { tag: "Err", error: refusal };
         if (total !== undefined && offset >= total) break;
         const end = offset + chunkSize - 1;
         const fetched = await fetchPart(
@@ -252,12 +293,17 @@ export class WorkerRelay {
           if (fetched.error.kind === "aborted" || signal.aborted) {
             return { tag: "Err", error: "user_abort" };
           }
+          if (offset > 0 && isConnectionError(fetched.error)) {
+            if (await outage.wait(signal)) continue;
+            return { tag: "Err", error: CONNECTION_LOST };
+          }
           const status = fetched.error.status !== undefined ? ` ${fetched.error.status}` : "";
           return {
             tag: "Err",
             error: `${fetched.error.kind}${status}: ${fetched.error.message ?? "download failed"} range=${offset}-${end} headers=[${[...scopedHeaders.keys()].join(",")}] (${plan.url.href})`,
           };
         }
+        outage.end();
         const bytes = fetched.value.bytes;
         if (bytes.byteLength === 0) break;
         // Do not hand the worker another chunk once the cancel landed mid-fetch.

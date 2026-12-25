@@ -1,26 +1,23 @@
 /**
- * Which plans are safe to relay through the page context?
+ * Which files may somebody else fetch for the download worker?
  *
- * The relay path streams `plan.url` bytes straight into a staged file and returns that file as
- * the finished download. It cannot resolve playlists, merge `url_audio`, or convert containers,
- * so accepting anything beyond a single-source progressive plan silently saves the wrong bytes.
+ * Some servers only answer the page or the service worker. Those read `plan.url` from start to end and
+ * pass the bytes on. The worker then goes on as if it had fetched the file itself, so it can be saved
+ * in any format. A playlist or a separate audio track would take requests of their own.
  */
 import type { DownloadPlan } from "../core/types.js";
 import { TransferStrategy } from "../core/types.js";
 
+/** Told when the page that has to fetch the media is closed or shows something else. */
+export const PAGE_GONE = "The page has to stay open for this download";
+
 const RELAY_ELIGIBLE_STRATEGIES: ReadonlySet<string> = new Set([
   TransferStrategy.HttpAudioVideoOneSource,
   TransferStrategy.HttpAudioVideoOneSourceJsFetch,
+  TransferStrategy.HttpStripAudioJsFetch,
   TransferStrategy.YoutubeAudioVideoOneSource,
+  TransferStrategy.YoutubeAudioOnly,
 ]);
 
-export function isPageRelayEligible(
-  plan: Pick<DownloadPlan, "strategy" | "url_audio" | "output_format" | "extension">,
-): boolean {
-  if (!RELAY_ELIGIBLE_STRATEGIES.has(plan.strategy)) return false;
-  if (plan.url_audio !== undefined) return false;
-  if (plan.output_format !== undefined) return false;
-  // An audio-only target needs extraction, which the raw relay staging cannot perform.
-  if (plan.extension === "mp3") return false;
-  return true;
-}
+export const isPageRelayEligible = (plan: Pick<DownloadPlan, "strategy" | "url_audio">): boolean =>
+  RELAY_ELIGIBLE_STRATEGIES.has(plan.strategy) && plan.url_audio === undefined;

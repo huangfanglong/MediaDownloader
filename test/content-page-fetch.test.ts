@@ -77,20 +77,27 @@ describe("page-context manifest fetch", () => {
     expect(await fetchPlaylistTextInPage("https://cdn.test/master.m3u8")).toEqual({ ok: false, error: "HTTP 404" });
   });
 
-  it("streams a file without following a redirect either", async () => {
+  it.each([
+    [
+      "leaves a redirect of a file to the service",
+      async () => ({ type: "opaqueredirect", status: 0, ok: false, body: null }),
+      { error: "Error: the server redirected the request", lost: true },
+    ],
+    [
+      "does not take a lost connection for a redirect",
+      async () => Promise.reject(new TypeError("Failed to fetch")),
+      { error: "Error: The server could not be reached" },
+    ],
+  ])("%s", async (_name, answer, report) => {
     const inits: Array<RequestInit | undefined> = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
-      inits.push(init);
-      throw new TypeError("Failed to fetch");
-    }));
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => (inits.push(init), answer())));
     const sent: Array<{ name: string; data: unknown }> = [];
     await handleMediaStreamRequest(
       { sendMessage: async (envelope: { msg: { name: string; data: unknown } }) => (sent.push(envelope.msg), { accepted: true }) } as never,
       { request_id: "r1", url: "https://cdn.test/film.mp4" },
     );
-    expect(inits.map((init) => init?.redirect)).toEqual(["error"]);
-    expect(sent).toEqual([
-      { name: RELAY_MESSAGES.MediaStreamError, data: { request_id: "r1", error: "TypeError: Failed to fetch", lost: true } },
-    ]);
+    // "manual" does not follow a redirect any more than "error" does, but can be told from a failure.
+    expect(inits.map((init) => init?.redirect)).toEqual(["manual"]);
+    expect(sent).toEqual([{ name: RELAY_MESSAGES.MediaStreamError, data: { request_id: "r1", ...report } }]);
   });
 });

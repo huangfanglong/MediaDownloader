@@ -28,6 +28,7 @@ const DOWNLOAD_LABELS: Record<string, { label: string; detail: string }> = {
 const WAITING_NOTES: Record<NonNullable<PanelDownloadRow["waiting"]>, string> = {
   rate_limit: "paused by server limit",
   no_answer: "waiting for server",
+  no_connection: "waiting for connection",
 };
 
 const NOTIFICATION_LABELS: Record<string, string> = {

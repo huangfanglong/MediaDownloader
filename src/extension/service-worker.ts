@@ -45,7 +45,8 @@ import { fetchBytes, type FetchLike } from "../transfer/fetch.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
 import type { RedirectStep } from "../transfer/checked-fetch.js";
 import { isPageRelayEligible } from "../transfer/relay-policy.js";
-import { markOf } from "../transfer/request-mark.js";
+import { markOf, withoutFragment } from "../transfer/request-mark.js";
+import { CONNECTION_LOST } from "../transfer/retry.js";
 import { isRangeBoundCdn } from "../transfer/ranged.js";
 import {
   isSafeManifestUrl,
@@ -91,6 +92,7 @@ import { Toolbar } from "./toolbar.js";
 import { createWorkerChannel, WorkerClient, workerErrorMessage } from "./worker-client.js";
 import { isRelayStreamMessage, WorkerRelay } from "./worker-relay.js";
 import { SessionPublisher } from "./session-publisher.js";
+import { SilenceTimer } from "./silence-timer.js";
 import { openOpfsRoot, removeStagedFile, type OpfsRoot } from "./staging.js";
 import { detectPlatform, type PlatformProfile } from "./platform.js";
 import { HeaderReplay, normalizeHeaderReplayUrl } from "./header-replay.js";
@@ -175,10 +177,14 @@ export class MediaDownloaderService {
   private readonly transferTouches = new Map<string, () => void>();
   /** Keeps the MV3 worker alive while transfers run (review 4.2). */
   private keepAliveTimer?: ReturnType<typeof setInterval>;
-  /** URLs the browser actually requested per tab (for safe manifest auto-enrichment). */
-  private readonly observedRequests = new Map<number, Set<string>>();
-  /** Pages each tab has left behind; tells an answer about the current page from a late one. */
+  /** URLs the browser actually requested per tab, and when (for safe manifest auto-enrichment). */
+  private readonly observedRequests = new Map<number, Map<string, number>>();
+  /** Addresses each tab has left behind; tells an answer about the current page from a late one. */
   private readonly pageVisits = new Map<number, number>();
+  /** The address each tab was last seen at. */
+  private readonly addresses = new Map<number, string>();
+  /** Tabs whose page is at another address than when it was asked for its details. */
+  private readonly movedTabs = new Set<number>();
   /** Exact encoded payload last handed to the panel; identical content is not re-sent. */
   private lastSnapshotSignature = "";
   /** Per-page-load panel nonce; a new panel must be answered even when nothing changed. */
@@ -244,6 +250,7 @@ export class MediaDownloaderService {
         onFetchBytes: (request) =>
           this.pageContext.fetchBytes(request.download_id, request.url, request.range),
         onNextStop: (request) => this.nextStop(request.download_id, request.mark),
+        onPrepareHosts: (request) => this.prepareHosts(request.download_id, request.origins),
       });
     this.relay = new WorkerRelay({
       runtime: this.gateway.runtime,
@@ -582,17 +589,25 @@ export class MediaDownloaderService {
       this.gateway.tabs.onRemoved((tabId) => {
         void this.ready.then(() => {
           this.forgetPage(tabId);
+          this.addresses.delete(tabId);
+          this.movedTabs.delete(tabId);
           if (this.session.current_win_tab.tab_id === tabId) this.session.current_win_tab = {};
           void this.publish();
         });
       }),
     );
     this.disposers.push(
-      this.gateway.tabs.onUpdated((tabId, info) => {
-        if (info.url === undefined) return;
+      this.gateway.tabs.onUpdated((tabId, { url }) => {
+        if (url === undefined) return;
         void this.ready.then(() => {
-          // The original drops the tab's discovered media on main-frame navigation.
-          this.forgetPage(tabId);
+          const before = this.addresses.get(tabId) ?? this.session.discovered.get(tabId)?.meta?.url?.href;
+          this.addresses.set(tabId, url);
+          // A jump within the page changes nothing about its media.
+          if (before !== undefined && withoutFragment(before) === withoutFragment(url)) return;
+          const isSameSite = before === undefined || safeUrl(before)?.origin === safeUrl(url)?.origin;
+          // On the same site it can still be the same page. A new one says so itself, see `openPage`.
+          if (isSameSite && /^https?:/u.test(url)) this.movePage(tabId);
+          else this.forgetPage(tabId);
           void this.publish();
         });
       }),
@@ -629,14 +644,34 @@ export class MediaDownloaderService {
     );
   }
 
-  /** Drop everything known about the page a tab was showing. */
-  private forgetPage(tabId: number): void {
-    this.engine.clearTab(tabId);
+  /** Drop everything known about the page a tab was showing, or everything from before `time`. */
+  private forgetPage(tabId: number, time = Number.POSITIVE_INFINITY): void {
+    this.engine.clearTab(tabId, time);
     this.focusByTab.delete(tabId);
     this.previews.clear(tabId);
-    this.observedRequests.delete(tabId);
+    const requests = [...(this.observedRequests.get(tabId) ?? [])].filter(([, at]) => at >= time);
+    if (requests.length > 0) this.observedRequests.set(tabId, new Map(requests));
+    else this.observedRequests.delete(tabId);
     this.session.discovered.delete(tabId);
+    if (this.engine.mediaForTab(tabId).size > 0) this.refreshTab(tabId);
+    this.movedTabs.delete(tabId);
     this.pageVisits.set(tabId, (this.pageVisits.get(tabId) ?? 0) + 1);
+  }
+
+  /** The page went to another address without being loaded anew. */
+  private movePage(tabId: number): void {
+    this.engine.turnPage(tabId);
+    this.focusByTab.delete(tabId);
+    this.movedTabs.add(tabId);
+    this.pageVisits.set(tabId, (this.pageVisits.get(tabId) ?? 0) + 1);
+  }
+
+  /** The tab shows a page that has just been loaded, or one that was left and came back. */
+  private async openPage(tabId: number, address: string | undefined, time: number): Promise<void> {
+    if (address !== undefined) this.addresses.set(tabId, address);
+    const hadMedia = this.session.discovered.has(tabId);
+    this.forgetPage(tabId, time);
+    if (hadMedia) await this.publish();
   }
 
   private subscribeMessages(): void {
@@ -647,7 +682,7 @@ export class MediaDownloaderService {
           void this.handleRelayMessage(envelope, sender, respond);
           return true;
         }
-        void this.handleMessage(envelope, sender.tab?.id, sender.frameId);
+        void this.handleMessage(envelope, sender.tab?.id, sender.frameId, sender.url);
       }),
     );
   }
@@ -753,6 +788,7 @@ export class MediaDownloaderService {
       if (existing.hash !== item.hash) this.engine.removeMedia(details.tabId, item.hash);
       // Refresh the signed URL but do not re-fetch/re-probe the already-parsed manifest.
       this.engine.refreshExternal({ ...item, hash: existing.hash }, details.tabId);
+      await this.describePage(details.tabId).catch(() => undefined);
       this.refreshTab(details.tabId);
       await this.publish();
       return;
@@ -765,7 +801,7 @@ export class MediaDownloaderService {
     );
     if (!listed) return;
 
-    await this.ensureTabMeta(details.tabId).catch(() => undefined);
+    await this.describePage(details.tabId).catch(() => undefined);
     const tab = this.engine.mediaForTab(details.tabId);
     this.session.discovered.set(details.tabId, {
       media: new Map(tab),
@@ -806,9 +842,10 @@ export class MediaDownloaderService {
     }
   }
 
-  /** Remember page title, thumbnail and naming rule once per page. */
-  private async ensureTabMeta(tabId: number): Promise<void> {
-    if (this.session.discovered.get(tabId)?.meta) return;
+  /** Remember page title, thumbnail and naming rule, once per address at which media is reported. */
+  private async describePage(tabId: number): Promise<void> {
+    if (this.session.discovered.get(tabId)?.meta && !this.movedTabs.has(tabId)) return;
+    this.movedTabs.delete(tabId);
     const meta = await this.resolveTabMeta(tabId);
     if (meta === undefined) return;
     this.session.discovered.set(tabId, { media: new Map(this.engine.mediaForTab(tabId)), meta });
@@ -851,7 +888,12 @@ export class MediaDownloaderService {
   // Messages
   // -------------------------------------------------------------------------
 
-  async handleMessage(envelope: Envelope, senderTabId?: number, senderFrameId?: number): Promise<void> {
+  async handleMessage(
+    envelope: Envelope,
+    senderTabId?: number,
+    senderFrameId?: number,
+    senderUrl?: string,
+  ): Promise<void> {
     await this.ready;
     const name = envelope.msg?.name;
     const data = envelope.msg?.data;
@@ -996,6 +1038,7 @@ export class MediaDownloaderService {
             media.frame_id = senderFrameId;
           }
           if (this.engine.absorbRedirectedHint(media, senderTabId) !== undefined) {
+            await this.describePage(senderTabId).catch(() => undefined);
             this.refreshTab(senderTabId);
             await this.publish();
             return;
@@ -1012,6 +1055,7 @@ export class MediaDownloaderService {
             this.engine.refreshExternal({ ...media, hash: existing?.hash ?? media.hash }, senderTabId);
             this.normaliseDetectedUrls(media);
             if (existing?.playlist === undefined) await this.enrichIfNeeded(media, senderTabId);
+            await this.describePage(senderTabId).catch(() => undefined);
             this.refreshTab(senderTabId);
             await this.publish();
             return;
@@ -1024,10 +1068,18 @@ export class MediaDownloaderService {
               // Adapter hints only carry a URL; enrich only observed or same-origin manifests.
               // Cross-origin quality metadata is probed in the page context instead (page-hook).
               await this.enrichIfNeeded(inserted, senderTabId);
-            await this.ensureTabMeta(senderTabId).catch(() => undefined);
+            await this.describePage(senderTabId).catch(() => undefined);
             this.refreshTab(senderTabId);
             await this.publish();
           }
+        }
+        return;
+      }
+      if (name === REBUILD_MESSAGES.PageOpened) {
+        const { at } = (data ?? {}) as { at?: unknown };
+        // Pages in frames come and go without the one that the tab shows.
+        if (senderTabId !== undefined && (senderFrameId ?? 0) === 0 && typeof at === "number") {
+          await this.openPage(senderTabId, senderUrl, at);
         }
         return;
       }
@@ -1156,7 +1208,9 @@ export class MediaDownloaderService {
     hash: string,
   ): Promise<{ media: MediaItem; meta: TabMeta } | undefined> {
     const media = this.engine.findMedia(tabId, hash);
-    if (media !== undefined) await this.ensureTabMeta(tabId).catch(() => undefined);
+    const known = this.session.discovered.get(tabId)?.meta;
+    // Details that were collected at an earlier address are the ones of the media found there.
+    if (media !== undefined && known === undefined) await this.describePage(tabId).catch(() => undefined);
     const meta = this.session.discovered.get(tabId)?.meta;
     if (media !== undefined && meta !== undefined) return { media, meta };
     this.addNotification({
@@ -1418,7 +1472,6 @@ export class MediaDownloaderService {
       await dressed.get(url.origin);
     });
     let failure: string | undefined;
-    let deadline: ReturnType<typeof setTimeout> | undefined;
     let failRace: ((error: Error) => void) | undefined;
     /**
      * The transfer budget is silence, not wall-clock: every progress report re-arms the window.
@@ -1427,23 +1480,18 @@ export class MediaDownloaderService {
      * reporting. The per-download controller stops service-owned range fetches and their
      * staging; the worker is asked to stop its own download.
      */
-    const armSilenceWindow = (): void => {
-      if (deadline !== undefined) clearTimeout(deadline);
-      deadline = setTimeout(() => {
-        deadline = undefined;
-        console.warn("[media-downloader] transfer stopped: no progress; aborting");
-        this.transferAborts.get(plan.download_id)?.abort();
-        this.worker.cancel(plan.download_id);
-        this.worker.abort(plan.download_id);
-        failRace?.(new Error("transfer timed out"));
-      }, this.transferDeadlineMs);
-    };
+    const silence = new SilenceTimer(this.transferDeadlineMs, () => {
+      console.warn("[media-downloader] transfer stopped: no progress; aborting");
+      this.transferAborts.get(plan.download_id)?.abort();
+      this.worker.cancel(plan.download_id);
+      this.worker.abort(plan.download_id);
+      failRace?.(new Error("transfer timed out"));
+    });
     const startDeadline = (): Promise<never> =>
       new Promise<never>((_, reject) => {
         failRace = reject;
       });
-    armSilenceWindow();
-    this.transferTouches.set(plan.download_id, armSilenceWindow);
+    this.transferTouches.set(plan.download_id, () => silence.touch());
     try {
       if (
         plan.is_youtube &&
@@ -1469,7 +1517,7 @@ export class MediaDownloaderService {
     } catch (error) {
       failure = workerErrorMessage(error);
     } finally {
-      if (deadline !== undefined) clearTimeout(deadline);
+      silence.stop();
       this.transferTouches.delete(plan.download_id);
       this.headerHosts.delete(plan.download_id);
       await Promise.all(dressed.values());
@@ -1493,10 +1541,13 @@ export class MediaDownloaderService {
 
     if (failure !== undefined && !userAborted()) {
       // A silence teardown means the transfer reported nothing at all: rerunning it through the
-      // page context would just wait the same window out again. Other failures keep the retry.
-      const timedOut = failure === "transfer timed out";
+      // page context would just wait the same window out again, and a page has no other connection
+      // than the one that was waited for in vain. A file that has arrived and could not be converted
+      // will not be another one, either. Other failures keep the retry.
+      const hasArrived = this.session.downloading.get(plan.download_id)?.status === "finalizing";
+      const isPointless = hasArrived || failure === "transfer timed out" || failure.includes(CONNECTION_LOST);
       const retryThroughPage =
-        !timedOut &&
+        !isPointless &&
         meta.tab_id !== undefined &&
         isPageRelayEligible(plan) &&
         (plan.is_youtube || /http (401|403|416)/u.test(failure));
@@ -1549,16 +1600,29 @@ export class MediaDownloaderService {
     return step;
   }
 
+  /** The parts of a stream often come from other servers than its playlist. */
+  private async prepareHosts(downloadId: string, origins: readonly string[]): Promise<void> {
+    const dress = this.headerHosts.get(downloadId);
+    const urls = origins.map(safeUrl).filter((url) => url !== undefined && /^https?:$/u.test(url.protocol));
+    await Promise.all(urls.map((url) => dress?.(url as URL)));
+  }
+
   /** Remember a URL the browser actually requested in a tab (bounded, per-tab). */
   private rememberObservedRequest(tabId: number, url: URL): void {
     if (tabId < 0 || url.href.length > MAX_CAPTURED_URL_LENGTH) return;
     let seen = this.observedRequests.get(tabId);
     if (seen === undefined) {
-      seen = new Set();
+      seen = new Map();
       this.observedRequests.set(tabId, seen);
     }
-    if (seen.size >= 1000) return;
-    seen.add(observedRequestKey(url));
+    const key = observedRequestKey(url);
+    seen.delete(key);
+    seen.set(key, this.now());
+    // A page can stay open for days, and it is the newest requests that lead to new media.
+    for (const oldest of seen.keys()) {
+      if (seen.size <= MAX_OBSERVED_REQUESTS) break;
+      seen.delete(oldest);
+    }
   }
 
   private onProgress(downloadId: string, progress: DownloadProgress): void {
@@ -1602,10 +1666,14 @@ export class MediaDownloaderService {
     this.userCancelled.delete(plan.download_id);
     if (isErr(outcome)) {
       console.warn("[media-downloader] download failed", outcome.error, composeFilename(plan));
+      const isRefused = /\bhttp 40[13]\b/iu.test(outcome.error);
       this.addNotification({
         type: "download_error",
         timestamp: this.now(),
-        details: outcome.error,
+        details:
+          isRefused && media.lacks_credentials === true
+            ? "The sign-in for this media is not known any more. Reload the page and try again."
+            : outcome.error,
         media_type: media.type,
       });
       await this.publish();
@@ -1763,6 +1831,9 @@ function panelInstanceOf(data: unknown): string | null {
   const instance = (data as { instance?: unknown }).instance;
   return typeof instance === "string" && instance.length > 0 ? instance : null;
 }
+/** Requests remembered per tab. */
+const MAX_OBSERVED_REQUESTS = 1_000;
+
 /** Records kept for the panel; it shows the newest one. */
 const MAX_NOTIFICATIONS = 50;
 

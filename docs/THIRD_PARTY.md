@@ -10,8 +10,9 @@ source is the `@ffmpeg/core@0.12.10` npm package and the upstream FFmpeg sources
 (https://github.com/ffmpegwasm/ffmpeg.wasm, https://ffmpeg.org). Rebuilds copy the files from
 `node_modules` (`npm install` is required before `npm run build`) and never commit the binaries.
 
-Measured browser limits of the single-thread build: 2 GiB wasm heap; ~1.66 GB peak browser working
-set for a 271 MB output; 1080p videos merge comfortably, long 1440p/4K outputs can exceed the heap
-and are rejected before merging. WebM is only ever a stream copy (VP8/VP9/AV1 + Vorbis/Opus): other
-sources are refused. MP4 is repackaged without re-encoding where the codecs allow it; re-encoding to
-MP4 is limited to clips of up to 3 minutes.
+The single-thread build has a 2 GiB wasm heap, but media does not pass through it as a whole: inputs
+are mounted as files and the output is written straight to the extension's file storage. Merging a
+747 MB video track took about 350 MB of memory and one of 2.2 GB about 630 MB. What long 4K videos
+do need is disk space, about twice their size while they are finished. WebM is only ever a stream
+copy (VP8/VP9/AV1 + Vorbis/Opus): other sources are refused. MP4 is repackaged without re-encoding
+where the codecs allow it; re-encoding to MP4 is limited to clips of up to 3 minutes.

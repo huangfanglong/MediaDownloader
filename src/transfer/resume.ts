@@ -6,17 +6,15 @@
  * where the last connection stopped, as long as the server still offers the same file.
  */
 import { ok, err, type Result } from "../core/option.js";
+import type { WaitReason } from "../core/types.js";
 import { fetchBytes, type FetchInitLike, type FetchLike, type FetchResponseLike } from "./fetch.js";
+import { Outage } from "./outage.js";
 import { parseContentRange } from "./range-integrity.js";
-import { otherError, readError, sleepWithAbort, type RetryError } from "./retry.js";
+import { disconnectedError, isConnectionError, otherError, readError, type RetryError } from "./retry.js";
 import { StallWatch } from "./stall-watch.js";
 
 /** A long body is measured in pieces of this size when looking for a connection that hangs. */
 const PIECE_BYTES = 1024 * 1024;
-/** Pauses between connections that bring nothing; the last one repeats. */
-const PAUSES_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000] as const;
-/** Time during which every new connection may fail before that is taken as final. */
-const GIVE_UP_AFTER_MS = 5 * 60_000;
 const MAX_RETRY_AFTER_MS = 5 * 60_000;
 
 export interface ResumableOptions {
@@ -25,7 +23,9 @@ export interface ResumableOptions {
   onChunk: (chunk: Uint8Array) => void | Promise<void>;
   onTotalSize?: (totalBytes: number) => void;
   /** Nothing is arriving at the moment. */
-  onWaiting?: () => void;
+  onWaiting?: (reason: WaitReason) => void;
+  /** Other files of the download are there already, so wait for a connection from the first byte on. */
+  isUnderway?: boolean;
 }
 
 /** What a response says about the file it belongs to. */
@@ -74,8 +74,8 @@ function isFinal({ kind, status = 0 }: RetryError): boolean {
 }
 
 /**
- * Download `url` to its end. As long as nothing has arrived, errors are left to the caller, who may
- * know another way to ask for the file.
+ * Download `url` to its end. As long as nothing of the download has arrived, errors are left to the
+ * caller, who may know another way to ask for the file.
  */
 export async function fetchResumable(
   fetchImpl: FetchLike,
@@ -83,14 +83,13 @@ export async function fetchResumable(
   init: FetchInitLike,
   options: ResumableOptions,
 ): Promise<Result<{ receivedBytes: number }, RetryError>> {
-  const { signal, onChunk, onTotalSize, onWaiting } = options;
-  const watch = new StallWatch({ pieceBytes: PIECE_BYTES, onSilence: onWaiting });
+  const { signal, onChunk, onTotalSize, onWaiting, isUnderway = false } = options;
+  const watch = new StallWatch({ pieceBytes: PIECE_BYTES, onSilence: () => onWaiting?.("no_answer") });
+  const outage = new Outage(onWaiting);
   let file: Offer | undefined;
   let canContinue = false;
   let received = 0;
   let stalls = 0;
-  let failures = 0;
-  let failingSince = 0;
 
   for (;;) {
     const from = received;
@@ -137,17 +136,13 @@ export async function fetchResumable(
       stalls = watch.completed > piecesBefore ? 1 : stalls + 1;
       continue;
     }
-    if (received > from) failures = 0;
-    if (failures === 0) failingSince = Date.now();
-    const isHopeless = !canContinue || isFinal(error) || Date.now() - failingSince > GIVE_UP_AFTER_MS;
-    if (received === 0 || isHopeless) return err(error);
-
-    const pause = Math.max(
-      PAUSES_MS[Math.min(failures, PAUSES_MS.length - 1)] ?? 0,
-      Math.min(error.retryAfterMs ?? 0, MAX_RETRY_AFTER_MS),
-    );
-    failures += 1;
-    if (pause > 0) onWaiting?.();
-    await sleepWithAbort(pause, signal);
+    if (received > from) outage.end();
+    const mayGoOn = received === 0 ? isUnderway && isConnectionError(error) : canContinue && !isFinal(error);
+    if (!mayGoOn) return err(error);
+    const isAskedAgain = await outage.wait(signal, {
+      atLeastMs: Math.min(error.retryAfterMs ?? 0, MAX_RETRY_AFTER_MS),
+      reason: error.status === 429 ? "rate_limit" : "no_connection",
+    });
+    if (!isAskedAgain) return err(error.kind === "http" ? error : disconnectedError());
   }
 }

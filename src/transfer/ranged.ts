@@ -11,6 +11,7 @@
  * chunks are concatenated into the final file.
  */
 import { err, ok, type Result } from "../core/option.js";
+import type { WaitReason } from "../core/types.js";
 import { declaredSize } from "./declared-size.js";
 import {
   fetchBytes,
@@ -19,17 +20,26 @@ import {
   type FetchInitLike,
   type FetchLike,
 } from "./fetch.js";
+import { Outage } from "./outage.js";
 import { checkRangeResponse } from "./range-integrity.js";
-import { abortedError, otherError, tooLargeError, withRetry, type RetryError } from "./retry.js";
+import {
+  abortedError,
+  disconnectedError,
+  isConnectionError,
+  otherError,
+  tooLargeError,
+  withRetry,
+  type RetryError,
+} from "./retry.js";
 import { StallWatch } from "./stall-watch.js";
 
 /** Largest accepted range from the live probe; 2 MiB worked, 4 MiB was rejected. */
 export const RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
 const MAX_RANGE_CHUNKS = 20000;
 /**
- * A failed chunk is retried twice (no delay, then 500 ms) so one transient blip does not discard
- * a transfer that may already have downloaded gigabytes. Terminal failures (4xx, abort, timeout,
- * an over-ceiling body) are not retried; the retry policy classifies them.
+ * A failed chunk is retried twice (no delay, then 500 ms), which settles a single blip. Terminal
+ * failures (4xx, abort, timeout, an over-ceiling body) are not retried; the retry policy classifies
+ * them. A connection that stays away is waited for once something has arrived, see outage.ts.
  */
 const CHUNK_ATTEMPTS = 3;
 const CHUNK_RETRY_DELAYS_MS = [0, 500] as const;
@@ -48,7 +58,9 @@ export interface RangedFetchOptions {
   onBytes?: (fetched: number, total: number | undefined) => void;
   onChunk?: (chunk: Uint8Array) => void | Promise<void>;
   /** Nothing is arriving at the moment. */
-  onWaiting?: () => void;
+  onWaiting?: (reason: WaitReason) => void;
+  /** Other files of the download are there already, so wait for a connection from the first byte on. */
+  isUnderway?: boolean;
   /**
    * Aggregate byte ceiling for the URL. Without `onChunk` it bounds what is retained in memory;
    * with `onChunk` it is a total transfer cap (the consumer still receives every chunk).
@@ -109,7 +121,8 @@ export async function fetchRanged(
 ): Promise<Result<RangedFetchResult, RetryError>> {
   const chunkSize = Math.max(64 * 1024, Math.min(options.chunkSize ?? RANGE_CHUNK_BYTES, RANGE_CHUNK_BYTES));
   const total = declaredSize(url);
-  const watch = new StallWatch({ onSilence: options.onWaiting });
+  const watch = new StallWatch({ onSilence: () => options.onWaiting?.("no_answer") });
+  const outage = new Outage(options.onWaiting);
   const parts: Uint8Array[] = [];
   let offset = 0;
   let fetchedTotal: number | undefined = total;
@@ -153,8 +166,13 @@ export async function fetchRanged(
         fetchedTotal = offset;
         break;
       }
+      if ((offset > 0 || options.isUnderway === true) && isConnectionError(result.error)) {
+        if (await outage.wait(options.signal)) continue;
+        return err(disconnectedError());
+      }
       return result;
     }
+    outage.end();
     const bytes = result.value.bytes;
     if (bytes.byteLength === 0) {
       if (total !== undefined && offset < total) return err(truncatedError(offset, total));

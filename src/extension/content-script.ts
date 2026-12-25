@@ -1,10 +1,9 @@
 /**
  * ISOLATED-world content script: bridges the page-world hook and the service worker.
  *
- * Evidence: 01-messaging-runtime.md §1-2 — the shipped isolated scripts speak to the MAIN-world
- * scripts over a per-page `BroadcastChannel("injected-<cyrb53(location.href)>")` (channels 4/5)
- * and to the service worker over `chrome.runtime.sendMessage` with channel 0. This is the
- * rebuilt reference adapter: it turns page hints into media items and posts them as `on_media`.
+ * It speaks to the page hook of the same document (see page-bridge.ts, channels 4/5) and to the
+ * service worker over `chrome.runtime.sendMessage` with channel 0. It turns page hints into
+ * media items and posts them as `on_media`.
  *
  * Hint kinds map onto the same item types the network sniffer produces, so the service worker's
  * manifest enrichment, planning and transfer layers work unchanged:
@@ -16,11 +15,13 @@ import { Channel, cyrb53 } from "../protocol/channels.js";
 import { MSG } from "../protocol/messages.js";
 import { REBUILD_MESSAGES, RELAY_MESSAGES, type MediaStreamAck } from "../protocol/rebuild-messages.js";
 import { encode } from "../protocol/serde.js";
-import { ok } from "../core/option.js";
-import type { MediaItem, PlaylistEntry } from "../core/types.js";
+import { err, ok } from "../core/option.js";
+import type { MediaItem, PlaylistEntry, WaitReason } from "../core/types.js";
 import { declaredSize } from "../transfer/declared-size.js";
 import { bytesForRange, checkRangeResponse, parseContentRange } from "../transfer/range-integrity.js";
 import { MAX_CAPTURED_URL_LENGTH } from "../transfer/capture-limits.js";
+import { Outage } from "../transfer/outage.js";
+import { CONNECTION_LOST, SERVER_UNREACHABLE, httpError, networkError, readError } from "../transfer/retry.js";
 import { StallWatch } from "../transfer/stall-watch.js";
 import {
   PAGE_ON_MEDIA_HINTS,
@@ -33,6 +34,7 @@ import {
   type PageMediaHint,
 } from "./media-hint.js";
 import type { Envelope } from "./gateways.js";
+import { offerPageBridge, type PageBridge } from "./page-bridge.js";
 
 export { PAGE_REQUEST_MEDIA_HINTS, PAGE_ON_MEDIA_HINTS };
 export type { PageMediaHint };
@@ -277,9 +279,6 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/** How long a page keeps asking a server that does not answer. */
-const PAGE_RELAY_PATIENCE_MS = 5 * 60_000;
-
 /**
  * Fetch media in the page's own context and stream it to the service worker.
  *
@@ -355,6 +354,16 @@ export async function handleMediaStreamRequest(
     }
     return received;
   };
+  /** Aborted once the service does not want the file any more. */
+  const unwanted = new AbortController();
+  const reportWaiting = (reason: WaitReason): void => {
+    void sendRelay({
+      msg: { name: RELAY_MESSAGES.MediaStreamWaiting, data: { request_id: data.request_id, reason } },
+      channel: Channel.FromInjectedToService,
+    }).then((isWanted) => {
+      if (!isWanted) unwanted.abort();
+    });
+  };
   let isLost = false;
   try {
     let offset = 0;
@@ -419,38 +428,60 @@ export async function handleMediaStreamRequest(
       contentLength?: number;
       value?: Uint8Array;
     }
-    const watch = new StallWatch();
+    const watch = new StallWatch({ onSilence: () => reportWaiting("no_answer") });
+    const outage = new Outage(reportWaiting);
     let stalls = 0;
-    let lastArrival = Date.now();
     for (let attempt = 0; attempt < 20000; attempt += 1) {
       const end = offset + RANGE_BYTES - 1;
       const requested = await watch.run<Answer>(stalls, async ({ signal, onBytes }) => {
-        const response = await fetch(data.url, {
-          credentials: "include",
-          cache: "no-store",
-          redirect: "error",
-          headers: { Range: `bytes=${offset}-${end}` },
-          signal,
-        }).catch((error: unknown) => {
-          isLost = !signal.aborted;
-          throw error;
-        });
+        let response: Response;
+        try {
+          response = await fetch(data.url, {
+            credentials: "include",
+            cache: "no-store",
+            // Not followed. Unlike "error" this tells a redirect from a lost connection.
+            redirect: "manual",
+            headers: { Range: `bytes=${offset}-${end}` },
+            signal,
+          });
+        } catch (error) {
+          if (signal.aborted) throw error;
+          return err(networkError(SERVER_UNREACHABLE));
+        }
+        if (response.type === "opaqueredirect") {
+          isLost = true;
+          throw new Error("the server redirected the request");
+        }
+        if (response.status >= 500) return err(httpError(response.status, `HTTP ${response.status}`));
         if (!response.ok) return ok({ response });
         const contentLength = checkHeaders(response);
         if (response.status === 200) return ok({ response, contentLength });
-        const value = await readBodyWithin(response, RANGE_BYTES, onBytes);
+        let value: Uint8Array | undefined;
+        try {
+          value = await readBodyWithin(response, RANGE_BYTES, onBytes);
+        } catch (error) {
+          if (signal.aborted) throw error;
+          return err(readError(String(error)));
+        }
         if (value === undefined) throw new Error(`range response is larger than the requested ${RANGE_BYTES} bytes`);
         return ok({ response, contentLength, value });
       });
       if (requested.tag === "Err") {
-        // Left hanging. Nothing of this part has been passed on yet, so just ask for it again. Not
-        // forever: the page only learns with its next chunk that the download was cancelled.
-        if (Date.now() - lastArrival > PAGE_RELAY_PATIENCE_MS) throw new Error("the server stopped answering");
-        stalls += 1;
+        // Nothing of this part has been passed on yet, so it can simply be asked for again.
+        const { kind, message } = requested.error;
+        if (kind === "stalled") {
+          stalls += 1;
+          reportWaiting("no_answer");
+        } else if (offset === 0 && kind !== "read") {
+          throw new Error(message);
+        } else if (!(await outage.wait(unwanted.signal))) {
+          throw new Error(CONNECTION_LOST);
+        }
+        if (unwanted.signal.aborted) return;
         continue;
       }
       stalls = 0;
-      lastArrival = Date.now();
+      outage.end();
       const { response, contentLength, value } = requested.value;
       // 416 means the previous chunk ended at the object size.
       if (response.status === 416 && offset > 0) break;
@@ -690,7 +721,7 @@ function runtimeContextAlive(runtime: RuntimeLike): boolean {
 export function installContentBridge(
   runtime: RuntimeLike,
   pageUrl: string,
-  channel: BroadcastChannel,
+  channel: PageBridge,
 ): () => void {
   /** Hash → last report time. Re-reporting keeps the service in sync after a worker eviction. */
   const lastSentAt = new Map<string, number>();
@@ -791,7 +822,7 @@ export function installContentBridge(
     return hints;
   };
 
-  const onPageMessage = (event: MessageEvent): void => {
+  const onPageMessage = (event: { data: unknown }): void => {
     const envelope = event.data as { msg?: { name?: string; data?: unknown }; channel?: number };
     if (envelope?.channel !== Channel.FromUntrustedInjectedToTrusted) return;
     if (envelope.msg?.name !== PAGE_ON_MEDIA_HINTS) return;
@@ -910,14 +941,18 @@ export function installContentBridge(
       void handleMediaStreamRequest(runtime, {
         request_id: requestId,
         url,
-      }).finally(() => activeRelayRequests.delete(requestId));
-      return;
+      }).finally(() => {
+        activeRelayRequests.delete(requestId);
+        sendResponse?.({ done: true });
+      });
+      // As long as this question stays open, the browser tells the service when the page goes away.
+      return true;
     }
     // Forward service→injected traffic to the page world over the trusted→untrusted channel.
     channel.postMessage({ msg: envelope.msg, channel: Channel.FromTrustedInjectedToUntrusted });
   };
 
-  channel.addEventListener("message", onPageMessage as EventListener);
+  channel.addEventListener("message", onPageMessage);
   runtime.onMessage.addListener(onServiceMessage);
 
   const request = (): void => {
@@ -927,6 +962,30 @@ export function installContentBridge(
       channel: Channel.FromTrustedInjectedToUntrusted,
     });
   };
+  /**
+   * Tell the service that the tab shows another page now. The browser reports a new page and a new
+   * address of the same page alike, but only in the first case what was found so far is history.
+   */
+  const announcePage = (): void => {
+    if (globalThis.top !== globalThis.self) return;
+    lastSentAt.clear();
+    lastSentVariants.clear();
+    sendToService({
+      msg: { name: REBUILD_MESSAGES.PageOpened, data: { at: Date.now() } },
+      channel: Channel.FromInjectedToService,
+    });
+  };
+  const page = globalThis.document as (Document & { prerendering?: boolean }) | undefined;
+  /** The browser took this page out of its memory again, with everything that was running in it. */
+  const onPageShow = (event: Event): void => {
+    if (!(event as PageTransitionEvent).persisted) return;
+    announcePage();
+    request();
+  };
+  // A page is loading when this script starts with it, and not when the script is put there later.
+  if (page?.prerendering === true) page.addEventListener("prerenderingchange", announcePage, { once: true });
+  else if (page?.readyState === "loading") announcePage();
+  globalThis.addEventListener?.("pageshow", onPageShow);
   // The page hook is injected at document_start, so player data may appear later: poll for a
   // while, and re-ask whenever an SPA navigation changes the URL (YouTube/Instagram are SPAs).
   let lastHref = globalThis.location.href;
@@ -973,12 +1032,13 @@ export function installContentBridge(
     clearInterval(navigationTimer);
     clearInterval(slowTimer);
     if (requestSoonTimer !== undefined) clearTimeout(requestSoonTimer);
-    channel.removeEventListener("message", onPageMessage as EventListener);
+    globalThis.removeEventListener?.("pageshow", onPageShow);
+    channel.removeEventListener("message", onPageMessage);
     runtime.onMessage.removeListener(onServiceMessage);
   };
 }
 
-/** Real boot: resolve the extension runtime and connect the per-page channel. */
+/** Real boot: resolve the extension runtime and connect to the page hook. */
 export function bootContentScript(): () => void {
   const scope = globalThis as {
     chrome?: { runtime: RuntimeLike };
@@ -1003,8 +1063,7 @@ export function bootContentScript(): () => void {
   const chromeApi = scope.chrome;
   if (!chromeApi?.runtime) return () => undefined;
   scope.__mediaDownloaderContentBridgeInstalled = true;
-  const channel = new BroadcastChannel(`injected-${cyrb53(globalThis.location.href)}`);
-  return installContentBridge(chromeApi.runtime, globalThis.location.href, channel);
+  return installContentBridge(chromeApi.runtime, globalThis.location.href, offerPageBridge(globalThis.document));
 }
 
 // Auto-boot when injected as a content script. Guarded so unit tests can import the module.

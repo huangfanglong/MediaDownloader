@@ -13,10 +13,10 @@ import { isSafeManifestChildUrl } from "../transfer/url-safety.js";
 import type { BrowserGateway, Envelope } from "./gateways.js";
 import type { Redirects } from "./redirects.js";
 import type { DownloadingEntry } from "./session-state.js";
-import type { PageText } from "./worker-client.js";
+import type { PageBytes, PageText } from "./worker-client.js";
 
 export interface PageContextDeps {
-  gateway: Pick<BrowserGateway, "runtime" | "scripting" | "network">;
+  gateway: Pick<BrowserGateway, "runtime" | "scripting" | "network" | "tabs">;
   redirects: Pick<Redirects, "addressForPage" | "next">;
   /** The live download a request belongs to; undefined once it ended. */
   entryFor(downloadId: string): DownloadingEntry | undefined;
@@ -64,7 +64,7 @@ export class PageContext {
    * Fetch a media segment in the originating page context when the worker is rejected.
    * `range` is the segment's `bytes=<start>-<end>` value; the reply holds exactly those bytes.
    */
-  async fetchBytes(downloadId: string, href: string, range?: string): Promise<string | undefined> {
+  async fetchBytes(downloadId: string, href: string, range?: string): Promise<PageBytes | undefined> {
     const target = this.resolve(downloadId, href);
     if (typeof target === "string") return undefined;
     const { reply } = await this.request(
@@ -78,9 +78,12 @@ export class PageContext {
       }),
       { readBack: true },
     );
-    if (reply?.ok === true && typeof reply.base64 === "string") return reply.base64;
+    if (reply?.ok === true && typeof reply.base64 === "string") return { base64: reply.base64 };
     if (typeof reply?.error === "string") {
       console.warn("[media-downloader] page-context segment fetch failed:", reply.error);
+    }
+    if (reply === undefined && (await this.deps.gateway.tabs.get(target.tabId)) === undefined) {
+      return { isPageGone: true };
     }
     return undefined;
   }

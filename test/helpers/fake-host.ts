@@ -2,6 +2,8 @@ import type { FetchInitLike, FetchLike, FetchResponseLike } from "../../src/tran
 
 /** How a server answers one request. Times are real unless the test uses fake timers. */
 export interface Delivery {
+  /** There is no connection: the request fails at once. */
+  isUnreachable?: boolean;
   status?: number;
   headers?: Record<string, string>;
   body?: Uint8Array;
@@ -71,6 +73,7 @@ export function fakeHost(answer: (request: HostRequest) => Delivery) {
     const attempt = 1 + requests.filter((earlier) => earlier.url === url && earlier.range === range).length;
     requests.push({ url, range, attempt, at: Date.now() });
     const delivery = answer({ url, range, attempt });
+    if (delivery.isUnreachable === true) throw new TypeError("Failed to fetch");
     await sleep(delivery.waitMs ?? 0, init?.signal);
     const { status = 200, headers = {} } = delivery;
     return {

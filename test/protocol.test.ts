@@ -3,7 +3,6 @@ import {
   Channel,
   WORKER_SERVICE_CHANNEL,
   cyrb53,
-  injectedHrefChannel,
 } from "../src/protocol/channels.js";
 import { decode, encode, structured } from "../src/protocol/serde.js";
 import { none, some, ok, err } from "../src/core/option.js";
@@ -64,12 +63,6 @@ describe("channel contract (proven from the shipped bundle)", () => {
 
   it("names the shared worker BroadcastChannel worker_service", () => {
     expect(WORKER_SERVICE_CHANNEL).toBe("worker_service");
-  });
-
-  it("derives per-page injected channel names as injected-<cyrb53(href)>", () => {
-    expect(injectedHrefChannel("https://example.com/movie.m3u8?x=1")).toBe(
-      "injected-6691518674872229",
-    );
   });
 });
 

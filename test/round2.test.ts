@@ -493,6 +493,19 @@ describe("YouTube player-response parsing + page fallback", () => {
     expect(hint?.audio_url).toContain("itag=140");
   });
 
+  it("offers every quality of a video that lasts for hours", () => {
+    const format = (height: number, gigabytes: number) => ({
+      url: `https://rr1.googlevideo.com/videoplayback?itag=${height}&clen=${gigabytes * 1e9}`,
+      mimeType: 'video/mp4; codecs="avc1.640028"',
+      height,
+    });
+    const [audio] = youtubePlayerResponseSample.streamingData.adaptiveFormats.slice(1);
+    const hints = hintsFromYouTubePlayerResponse({
+      streamingData: { adaptiveFormats: [format(2160, 13.5), format(1080, 2.7), format(480, 0.7), audio] },
+    } as never);
+    expect(hints[0]?.variants?.map(({ height, size }) => [height, size])).toEqual([[2160, 13.5e9], [1080, 2.7e9], [480, 0.7e9]]);
+  });
+
   it("uses the page player response when the InnerTube request is blocked", async () => {
     (globalThis as { ytInitialPlayerResponse?: unknown }).ytInitialPlayerResponse = youtubePlayerResponseSample;
     try {
